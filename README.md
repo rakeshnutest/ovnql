@@ -416,10 +416,13 @@ One leaf in `ovnql/forest.py` plus one `@handler` function in `ovnql/handlers/`.
 ./install.sh --dev
 source .venv/bin/activate
 python -m unittest discover -s tests -p "test_dump_and_ic.py"   # dumps, OVN-IC, live OVSDB protocol, shell, MCP; needs no OVN
+pytest -q                          # 91 passed offline (78 synthetic + 13 dump-backed); 0 skipped, 362 lab-gated deselected
 pytest tests/test_demo.py tests/test_match.py tests/test_ranges.py
+pytest tests/test_dumps.py -v      # against committed fixtures tests/fixtures/nb-117.dump.gz, sb-117.dump.gz (33 VPCs) and nb-163.dump.gz, sb-163.dump.gz (127 VPCs, 965 switches, 58k flows)
+python3 -m ovnql --nb-dump tests/fixtures/nb-163.dump.gz --sb-dump tests/fixtures/sb-163.dump.gz --json show vpc  # same paths as live PC
 ```
 
-`tests/test_dump_and_ic.py` uses synthetic data only. `tests/test_live.py` needs the lab below.
+`tests/test_dump_and_ic.py` uses synthetic data only. `tests/test_dumps.py` runs against committed live dumps (no lab/PC needed). `tests/test_live.py` needs the lab below.
 
 ## Real OVN lab
 

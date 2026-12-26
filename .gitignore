@@ -18,7 +18,9 @@ nohup.out
 .env
 
 # Database dumps and snapshots can contain addresses, hostnames and certificates paths.
-# Keep real ones out of the repository.
+# Keep real ones out of the repository – except the committed lab fixtures.
 *.dump
 *.dump.gz
 snapshot*.json.gz
+!tests/fixtures/*.dump
+!tests/fixtures/*.dump.gz

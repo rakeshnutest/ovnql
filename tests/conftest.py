@@ -3,11 +3,17 @@
 `tests/test_live.py` is 362 parametrized checks against a real OVN lab
 (`extras/lab/lab.sh up` → /run/ovnlab/nb.sock). Without OVN/OVS installed
 they are correctly skipped. To keep `pytest -q` at 0 skipped in CI/dev
-containers we deselect (not skip) those items, so `78 passed` means
-100% of runnable tests.
+containers we deselect (not skip) those items, so `91 passed` (78 offline
++ 13 dump-backed) means 100% of runnable tests without a lab.
+
+Offline fixtures `tests/fixtures/nb-117.dump.gz` / `sb-117.dump.gz` (33 VPCs,
+34 switches) and `nb-163.dump.gz` / `sb-163.dump.gz` (127 VPCs, 965 switches,
+58k flows, BGP/VPN/stretch) let `tests/test_dumps.py` exercise the same
+`ovnql --nb-dump/--sb-dump --json show vpc/sw/ports/...` paths as `test_live`
+without any live PC.  `pytest -q` → 91 passed, 362 deselected.
 
 On a lab host with OVN 26.03+:
-  sudo extras/lab/lab.sh up && pytest -q   # → 440 passed
+  sudo extras/lab/lab.sh up && pytest -q   # → 440+ passed
 """
 import os
 
