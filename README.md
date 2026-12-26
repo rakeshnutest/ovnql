@@ -1,5 +1,7 @@
 # ovnql
 
+Read-only `show`/`verify`/`trace`/`sql` and FNS flow verification over OVN Northbound/Southbound — live, dump, or demo. **Docs:** [`docs/cli-reference.md`](docs/cli-reference.md) (full CLI) · [`docs/verify-fns-flow.md`](docs/verify-fns-flow.md) (FNS deep dive) · [`docs/design-cadmus-verification.md`](docs/design-cadmus-verification.md) (architecture).
+
 Read-only `show`/`verify`/`trace` commands and an MCP server over OVN Northbound and Southbound databases. It works against:
 
 - **live OVN** (`tcp:`, `ssl:` or `unix:` OVSDB remotes),
