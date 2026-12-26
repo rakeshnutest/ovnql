@@ -122,9 +122,76 @@ _run_trace = _run_trace_impl
 # Keep original helpers for tests that import from pyengine
 _FLOW_SHOW_TOP = {"policies","policy","service_groups","service_group","service-groups","service-group","groups","address_groups","address_group","address-groups","address-group","entity_groups","entity_group","entity-groups","entity-group","network_functions","network_function","network-functions","network-function","service_chains","service_chain","service-chains","service-chain","functions","categories","category","cat","cats","ag","sg","eg","ags","sgs","egs","groups"}
 
+def _normalize_window_tokens(words):
+    """Expand sugar tokens like '-24h'/'-600m' to '--window 24h' and bare fail/discovered."""
+    import re as _re
+    _W = _re.compile(r"^-(\d+[smhd])$", _re.I)
+    out = []
+    for w in words:
+        m = _W.match(w)
+        if m:
+            out += ["--window", m.group(1)]
+            continue
+        lw = w.lower().lstrip("-")
+        if lw in ("fail", "failed", "fails", "failure", "mismatch", "mismatched"):
+            out.append("--fail")
+            continue
+        if lw in ("discovered", "discover", "disc"):
+            out.append("--discovered")
+            continue
+        out.append(w)
+    return out
+
 def run_pure(path, args, opts, engine):
     """Execute a command using pure Python stdlib."""
     p = tuple(path)
+    # Cadmus and verify-fns-flow are pure-Python handlers that must not hit SQL.
+    if p in (("cadmus", "check"), ("verify", "fns", "flow")):
+        try:
+            from . import forest as _forest
+            from .cli import Context, leaf_parser
+            # re-resolve to get fresh leaf with normalized window tokens
+            _path2, _leaf2, _rest2 = _forest.resolve(list(path))
+            # normalize sugar tokens in _rest2 before parsing
+            _rest2 = _normalize_window_tokens(_rest2)
+            # also normalize any window token that was swallowed as part of path's rest via args
+            # (args already parsed by cli.run may have window as port – preserve)
+            fn2 = _leaf2.load()
+            # if cli already parsed args, reuse them; otherwise parse normalized rest
+            try:
+                # try to reparse with normalized tokens if needed
+                _args2 = leaf_parser(_path2, _leaf2, fn2).parse_args(_rest2) if _rest2 else args
+                # merge window from original args if present and not in reparse
+                for k in ("window_arg", "since", "port", "window_24h", "window_1h"):
+                    if hasattr(args, k) and not hasattr(_args2, k):
+                        setattr(_args2, k, getattr(args, k))
+                args = _args2
+            except Exception:
+                pass
+            # normalize window token that landed in port positional (e.g. "verify fns flow -24h")
+            if hasattr(args, "port") and isinstance(getattr(args, "port"), str):
+                pv = getattr(args, "port") or ""
+                if pv.strip().startswith("-"):
+                    try:
+                        from .idf.cadmus import parse_window as _pw
+                        _pw(pv.strip())  # validates 1m..30d
+                        # it's a window token mis-placed in port – move it
+                        if not getattr(args, "window_arg", None) and not getattr(args, "since", None):
+                            setattr(args, "window_arg", pv.strip().lstrip("-"))
+                            setattr(args, "port", None)
+                    except Exception:
+                        pass
+            ctx2 = Context(engine, getattr(engine, "_py_opts", None) or opts)
+            q = fn2(ctx2, args)
+            import json as _json
+            raw = q.params[0] if getattr(q, "params", None) else "[]"
+            rrows = _json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+            if not isinstance(rrows, list):
+                rrows = [rrows] if isinstance(rrows, dict) else []
+            names = q.columns or (list(rrows[0].keys()) if rrows else [])
+            return {"names": names, "rows": rrows, "sql": "-- pure", "warnings": getattr(engine, "warnings", []), "mode": getattr(engine, "mode", "both"), "inline_regs": False, "record": False, "empty": getattr(q, "empty", "no rows"), "text": getattr(q, "text", None)}
+        except Exception as e:
+            raise
     if p and len(p) >= 2 and p[0] == "show" and p[1] in _FLOW_SHOW_TOP:
         from .cli import _run_flow
 
@@ -187,9 +254,9 @@ def run_pure(path, args, opts, engine):
             return {"names": names, "rows": rrows, "sql": "-- pure", "warnings": engine.warnings, "mode": engine.mode, "inline_regs": False, "record": False, "empty": getattr(q, "empty", "no rows"), "text": getattr(q, "text", None)}
         except Exception as e:
             raise
-    if p == ("trace",):
+    if p == ("trace",) or p == ("trace", ""):
         res = _run_trace(engine, args)
-    elif p == ("verify",):
+    elif p == ("verify",) or p == ("verify", ""):
         res = _run_verify(engine, args)
     elif p == ("show", "path"):
         if not hasattr(args, "one_way") or args.one_way is None:

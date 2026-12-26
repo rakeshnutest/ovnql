@@ -85,7 +85,15 @@ FOREST = {
         "tables": Leaf("system:tables", "tables and views you can query", ic="same"),
         "schema": Leaf("system:schema", "columns of a table or view", ic="same"),
     },
-    "verify": Leaf("security:verify", "verify ACLs (IPv4 & IPv6, src outbound + dst inbound, cookies) between two ports", "nb"),
+    "verify": {
+        "": Leaf("security:verify", "verify ACLs (IPv4 & IPv6, src outbound + dst inbound, cookies) between two ports", "nb"),
+        "fns": {
+            "flow": Leaf("fns_flow:fns_flow", "verify FNS – discovered Cadmus vs ACL allow/drop; deduped on (src_ip,dst_ip,proto,dport,rule), duplicate-IP via LSP label, --fail for MISMATCH only; default last 1h, window -24h/-2m, --limit OOM cap", "nb"),
+        },
+    },
+    "cadmus": {
+        "check": Leaf("cadmus_check:cadmus_check", "answer all vs discovered, deduped on 5-tuple ignoring src port (every window, even -2m); OOM-safe default last 1h", ic="same"),
+    },
     "trace": Leaf("trace:trace", "full hop-by-hop trace (switches, routers, hosts, tunnels, ACLs, ECMP/routes, RC HA, NAT, PBR, tcpdump)", "nb"),
     "sql": Leaf("query:sql", "run one SELECT over ovn_nb.*, ovn_sb.*, ovn_views.*", ic="same"),
     # cadmus observed flows – IDF network_flow_info (dimension_fact_table)
@@ -173,14 +181,25 @@ def resolve(words):
     """Walk the forest. Returns (path, leaf, remaining words)."""
     node, path, words = FOREST, [], list(words)
     while isinstance(node, dict):
-        if not words or words[0].startswith("-"):
-            raise OvnqlError(f"incomplete command {' '.join(path) or '(empty)'!r}. Next: {', '.join(node)}")
+        if not words or (words[0].startswith("-") and not __import__("re").match(r"^-(\d+[smhd])$", words[0], __import__("re").I)):
+            # if this level has a default "" leaf (e.g. `verify <from> <to>`), use it
+            if "" in node:
+                path.append("")
+                node = node[""]
+                break
+            raise OvnqlError(f"incomplete command {' '.join(path) or '(empty)'!r}. Next: {', '.join(k for k in node if k)}")
         w = words.pop(0)
         w = w if w in node else ALIASES.get(w, w)
         if w not in node:
+            # default "" leaf consumes no keyword: treat remaining as args for it
+            if "" in node:
+                words.insert(0, w)  # put back the non-keyword for the leaf's parser
+                path.append("")
+                node = node[""]
+                break
             hint = difflib.get_close_matches(w, node, 3)
             raise OvnqlError(f"unknown command {' '.join([*path, w])!r}. " +
-                             (f"Did you mean: {', '.join(hint)}?" if hint else f"Choose from: {', '.join(node)}"))
+                             (f"Did you mean: {', '.join(hint)}?" if hint else f"Choose from: {', '.join(k for k in node if k)}"))
         path.append(w)
         node = node[w]
     return path, node, words

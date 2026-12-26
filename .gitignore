@@ -24,3 +24,6 @@ nohup.out
 snapshot*.json.gz
 !tests/fixtures/*.dump
 !tests/fixtures/*.dump.gz
+!ovnql/data/cadmus_*.json.gz
+!ovnql/data/demo.json.gz
+!ovnql/data/demo_idf.json

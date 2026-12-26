@@ -1265,6 +1265,12 @@ def run(words, opts, engine):
     if _is_show_port_set(words):
         return _run_show_port_set(words, opts, engine)
     path, leaf, rest = forest.resolve(words)
+    # normalize sugar: -24h -> --window 24h, bare fail/discovered -> --fail/--discovered
+    try:
+        from .pyengine import _normalize_window_tokens as _nwt
+        rest = _nwt(rest)
+    except Exception:
+        pass
     if engine.is_ic:
         if not leaf.ic:
             raise OvnqlError(
