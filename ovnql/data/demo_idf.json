@@ -1,0 +1,470 @@
+{
+  "category": [
+    {
+      "entity_guid": {
+        "entity_type_name": "category",
+        "entity_id": "cat-uuid-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "fq_name",
+          "value": {
+            "str_value": "pc1_vpc_cat/common_vpc_cat"
+          }
+        },
+        {
+          "name": "name",
+          "value": {
+            "str_value": "common_vpc_cat"
+          }
+        },
+        {
+          "name": "key",
+          "value": {
+            "str_value": "common_vpc_cat"
+          }
+        },
+        {
+          "name": "value",
+          "value": {
+            "str_value": "common_vpc_cat"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "category",
+        "entity_id": "cat-uuid-2"
+      },
+      "attribute_data_map": [
+        {
+          "name": "fq_name",
+          "value": {
+            "str_value": "pc1_vpc_cat/vpc_red_cat"
+          }
+        },
+        {
+          "name": "name",
+          "value": {
+            "str_value": "vpc_red_cat"
+          }
+        },
+        {
+          "name": "key",
+          "value": {
+            "str_value": "vpc_red_cat"
+          }
+        },
+        {
+          "name": "value",
+          "value": {
+            "str_value": "vpc_red_cat"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "category",
+        "entity_id": "cat-uuid-blue"
+      },
+      "attribute_data_map": [
+        {
+          "name": "fq_name",
+          "value": {
+            "str_value": "pc1_vpc_cat/vpc_blue_cat"
+          }
+        },
+        {
+          "name": "name",
+          "value": {
+            "str_value": "vpc_blue_cat"
+          }
+        },
+        {
+          "name": "key",
+          "value": {
+            "str_value": "vpc_blue_cat"
+          }
+        },
+        {
+          "name": "value",
+          "value": {
+            "str_value": "vpc_blue_cat"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "category",
+        "entity_id": "cat-uuid-3"
+      },
+      "attribute_data_map": [
+        {
+          "name": "fq_name",
+          "value": {
+            "str_value": "Environment/Production"
+          }
+        },
+        {
+          "name": "name",
+          "value": {
+            "str_value": "Production"
+          }
+        },
+        {
+          "name": "key",
+          "value": {
+            "str_value": "Environment"
+          }
+        },
+        {
+          "name": "value",
+          "value": {
+            "str_value": "Production"
+          }
+        }
+      ]
+    }
+  ],
+  "network_security_policy": [
+    {
+      "entity_guid": {
+        "entity_type_name": "network_security_policy",
+        "entity_id": "pol-uuid-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "allow-web-to-db"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "Allow web tier to db tier on 5432"
+          }
+        },
+        {
+          "name": "vpc_uuid",
+          "value": {
+            "str_value": "c417feea-ea3d-488f-bce0-22aa8e401200"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "network_security_policy",
+        "entity_id": "pol-uuid-2"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "deny-all-egress"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "Default deny egress"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "network_security_policy",
+        "entity_id": "pol-uuid-3"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "allow-ssh-mgmt"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "Allow SSH from mgmt subnet"
+          }
+        }
+      ]
+    }
+  ],
+  "network_address_group": [
+    {
+      "entity_guid": {
+        "entity_type_name": "network_address_group",
+        "entity_id": "ag-uuid-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "mgmt-subnet"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "Management subnet 10.0.1.0/24"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "network_address_group",
+        "entity_id": "ag-uuid-2"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "db-tier-ips"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "DB tier IP pool"
+          }
+        }
+      ]
+    }
+  ],
+  "network_entity_group": [
+    {
+      "entity_guid": {
+        "entity_type_name": "network_entity_group",
+        "entity_id": "eg-uuid-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "web-servers"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "Web tier entity group"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "network_entity_group",
+        "entity_id": "eg-uuid-2"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "db-servers"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "DB tier entity group"
+          }
+        }
+      ]
+    }
+  ],
+  "network_service_group": [
+    {
+      "entity_guid": {
+        "entity_type_name": "network_service_group",
+        "entity_id": "sg-uuid-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "postgres-5432"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "Postgres service on 5432/tcp"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "network_service_group",
+        "entity_id": "sg-uuid-2"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "ssh-22"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "SSH service on 22/tcp"
+          }
+        }
+      ]
+    }
+  ],
+  "service_chain": [
+    {
+      "entity_guid": {
+        "entity_type_name": "service_chain",
+        "entity_id": "sc-uuid-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "fw-chain"
+          }
+        },
+        {
+          "name": "description",
+          "value": {
+            "str_value": "Firewall service chain"
+          }
+        }
+      ]
+    }
+  ],
+  "atlas_virtual_network": [
+    {
+      "entity_guid": {
+        "entity_type_name": "atlas_virtual_network",
+        "entity_id": "c417feea-ea3d-488f-bce0-22aa8e401200"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "pc1_vpc_red"
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "atlas_virtual_network",
+        "entity_id": "f2571bbe-5afb-4d0b-af35-0cedbeda4dfe"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "pc1_vpc_blue"
+          }
+        }
+      ]
+    }
+  ],
+  "abac_entity_capability": [
+    {
+      "entity_guid": {
+        "entity_type_name": "abac_entity_capability",
+        "entity_id": "abac-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "kind",
+          "value": {
+            "str_value": "virtual_network"
+          }
+        },
+        {
+          "name": "kind_id",
+          "value": {
+            "str_value": "c417feea-ea3d-488f-bce0-22aa8e401200"
+          }
+        },
+        {
+          "name": "category_id_list",
+          "value": {
+            "str_list": {
+              "value_list": [
+                "cat-uuid-1",
+                "cat-uuid-2"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "entity_guid": {
+        "entity_type_name": "abac_entity_capability",
+        "entity_id": "abac-2"
+      },
+      "attribute_data_map": [
+        {
+          "name": "kind",
+          "value": {
+            "str_value": "virtual_network"
+          }
+        },
+        {
+          "name": "kind_id",
+          "value": {
+            "str_value": "f2571bbe-5afb-4d0b-af35-0cedbeda4dfe"
+          }
+        },
+        {
+          "name": "category_id_list",
+          "value": {
+            "str_list": {
+              "value_list": [
+                "cat-uuid-blue",
+                "cat-uuid-1"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "virtual_network": [
+    {
+      "entity_guid": {
+        "entity_type_name": "virtual_network",
+        "entity_id": "sub-uuid-1"
+      },
+      "attribute_data_map": [
+        {
+          "name": "name",
+          "value": {
+            "str_value": "pc1_vpc_red_inbound_cat_sub"
+          }
+        },
+        {
+          "name": "ipv4_subnet",
+          "value": {
+            "str_value": "192.168.2.0/28"
+          }
+        },
+        {
+          "name": "overlay_network_uuid",
+          "value": {
+            "str_value": "c417feea-ea3d-488f-bce0-22aa8e401200"
+          }
+        }
+      ]
+    }
+  ]
+}

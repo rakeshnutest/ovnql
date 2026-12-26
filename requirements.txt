@@ -1,0 +1,10 @@
+# ovnql requires Python 3.10+ and ZERO third-party packages in pure-Python mode.
+# Run directly without installing anything:
+#   python3 -m ovnql --demo trace web1 db1 --proto tcp --dport 5432
+#   python3 -m ovnql --nb nb.dump --sb sb.dump
+#
+# Optional extras:
+# numpy         # for extended query helpers (`pip install ".[sql]"`)
+# pandas        # for NVIDIA Auto Ontology integration (`pip install ".[auto-ontology]"`)
+# mcp           # for MCP server mode (`pip install ".[dev]"`)
+# pytest        # for running the full test suite (`pip install ".[dev]"`)
