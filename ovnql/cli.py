@@ -964,10 +964,17 @@ def _run_flow(words, opts, engine):
 
 
 def _is_show_host(words):
-    if len(words) >= 2 and words[0] == "show" and words[1] in ("host", "hosts", "host-ovs", "host_ovs", "host-bridges", "host_bridges", "ovs", "host_bridges"):
+    if len(words) >= 2 and words[0] == "show" and words[1] in (
+        "host", "hosts",
+        "host-ovs", "host_ovs", "ovs",
+        "host-bridges", "host_bridges", "bridges", "bridge",
+        "host-lacp", "host_lacp", "lacp", "bond", "bonds",
+        "tap", "taps", "tap-interfaces", "tap_interfaces", "interfaces-phys", "nic", "nics",
+    ):
         return True
-    # also handle dash variants
-    if len(words) >= 2 and words[0] == "show" and words[1].replace("_","-") in ("host-ovs","host-bridges"):
+    if len(words) >= 2 and words[0] == "show" and words[1].replace("_","-") in (
+        "host-ovs","host-bridges","host-lacp","tap-interfaces","interfaces-phys",
+    ):
         return True
     return False
 
@@ -991,11 +998,29 @@ def _run_show_host(words, opts, engine):
     # Build rows purely via Python using engine.fetch / Net
     # Use helpers from host handler module if present, else inline
     try:
-        from .handlers.host import _build_host_rows, _build_host_ovs_rows
+        from .handlers.host import _build_host_rows, _build_host_ovs_rows, _build_bridges_rows, _build_lacp_rows, _build_taps_rows
         if sub in ("host","hosts"):
             return _build_host_rows(ctx, args)
-        else:
+        elif sub in ("host-bridges","bridges","bridge"):
+            return _build_bridges_rows(ctx, args)
+        elif sub in ("host-lacp","lacp","bond","bonds"):
+            return _build_lacp_rows(ctx, args)
+        elif sub in ("tap","taps","tap-interfaces","tap-interfaces","tap_interfaces","interfaces-phys","nic","nics","interfaces-phys"):
+            return _build_taps_rows(ctx, args)
+        elif sub in ("host-ovs", "ovs"):
             return _build_host_ovs_rows(ctx, args)
+        else:
+            # fallback to generic handler (its dict path)
+            q = fn(ctx, args)
+            if isinstance(q, dict) and "rows" in q:
+                return q
+            import json as _j
+            raw = q.params[0] if getattr(q, "params", None) else "[]"
+            rrows = _j.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+            if not isinstance(rrows, list):
+                rrows=[rrows] if isinstance(rrows, dict) else []
+            names = q.columns or (list(rrows[0].keys()) if rrows else [])
+            return {"names": names, "rows": rrows, "sql": getattr(q, "sql", ""), "warnings": getattr(engine,"warnings",[]), "mode": getattr(engine,"mode","both"), "inline_regs": False, "record": getattr(q,"record",False), "empty": getattr(q,"empty","no rows"), "text": getattr(q,"text",None)}
     except Exception as e:
         # fallback: try handler directly (it returns Query requiring SQL) – convert via _run_flow style
         q = fn(ctx, args)
@@ -1345,6 +1370,8 @@ def run(words, opts, engine):
     except Exception:
         pass
     q = fn(ctx, args)
+    if isinstance(q, dict) and "rows" in q and "names" in q:
+        return q
     sql, params = q.sql, q.params
     if opts.match or opts.sort or (opts.limit is not None):
         sql = f"SELECT * FROM ({sql})"
