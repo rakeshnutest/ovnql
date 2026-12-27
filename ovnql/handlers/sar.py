@@ -1,3 +1,4 @@
+import argparse
 """show link saturation – SAR ifutil + link-health from AHV+PC.
 
 Sources:
@@ -147,11 +148,43 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
     import pandas as pd
 
     sources = list_sar_sources(dump_dir)
+    # discover expected AHV hosts from dump (even if SA missing)
+    expected_hosts: set = set()
+    missing_hosts: list = []
+    if dump_dir:
+        try:
+            import pathlib as _pl
+            ag = _pl.Path(dump_dir) / "ahv_gateway"
+            if not ag.is_dir() and _pl.Path(dump_dir).name == "ahv_gateway":
+                ag = _pl.Path(dump_dir)
+            if ag.is_dir():
+                for child in ag.iterdir():
+                    if child.is_dir():
+                        expected_hosts.add(child.name)
+                missing_hosts = sorted(expected_hosts - set(sources.keys()))
+                for h in missing_hosts:
+                    warnings.append(f"{h}: host not reachable — no SAR data in dump (AHV down / metrics not collected / GW unreachable)")
+                    if fail_only:
+                        anomalies_all.append({"host": h, "type": "Host Not Reachable", "severity": "critical", "iface": "-", "metric": "SAR", "peak": 0, "start": "", "end": "", "duration_min": 0, "desc": "No /var/log/sa/sa* found for this host in AHV-GW dump; host may be down or metrics collection failed"})
+                    else:
+                        # still surface as row placeholder so user sees it
+                        pass
+        except Exception:
+            missing_hosts = []
     if not sources:
+        # if we at least know expected hosts, surface them as not-reachable rows
+        if expected_hosts:
+            rows = []
+            for h in sorted(expected_hosts):
+                rows.append({"host": h, "nic": "-", "iface": "-", "time_range": "-", "peak_time": "-", "%ifutil_peak": None, "%ifutil_avg": None, "pps_peak": None, "anomaly": "critical: Host Not Reachable (no SAR)", "anomaly_count": 1, "intervals": 0, "status": "UNKNOWN", "health": 0, "lldp": ""})
+            return {"names": ["host","nic","time_range","peak_time","%ifutil_peak","pps_peak","anomaly","anomaly_count","intervals","status","health","lldp"], "rows": rows, "sql": "-- no SAR sources but AHV hosts expected", "warnings": warnings, "mode":"both", "empty": "no SAR sources", "record": False, "inline_regs": False}
         return {"names": ["host","iface","info"], "rows": [], "sql": "-- no SAR sources", "warnings": ["no SAR sources: no dump AHV sa* and no /var/log/sa on this host; run `flow_pc_dump.py --output_dir /home/nutanix/pc_dump_mini` with metrics (AHV GW `metrics` class) and ensure PC /var/log/sa exists"], "mode":"both", "empty": "no SAR sources", "record": False, "inline_regs": False}
 
-    warnings = []
-    anomalies_all = []
+    warnings = list(warnings)  # copy existing missing-host warnings
+    # anomalies_all already seeded with missing-host critical entries if fail_only; else seed for visibility
+    if missing_hosts and not fail_only:
+        for h in missing_hosts:
+            anomalies_all.append({"host": h, "type": "Host Not Reachable", "severity": "critical", "iface": "-", "metric": "SAR", "peak": 0, "start": "", "end": "", "duration_min": 0, "desc": "No /var/log/sa/sa* found for this host in AHV-GW dump; host may be down or metrics collection failed"})
     now = time.time()
     cutoff_ts = (now - window_secs) if window_secs else None
     cap = link_capacity_kbps(speed_label or "1 Gbps")
@@ -277,13 +310,35 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
         label = f"{worst['severity']}: {worst['type']} {worst['peak']}{worst['metric']} ({len(lst)}×)"
         return label, len(lst), worst["severity"]
 
+    # if hosts are missing, still return rows for them (robust: unreachable host display)
+    if missing_hosts:
+        for h in missing_hosts:
+            if not any(r.get("host")==h for r in []):  # placeholder, actual rows appended below
+                pass
     if not nic_chunks:
+        # include missing-host placeholder rows so --fail still shows unreachable hosts
+        placeholder_rows = []
+        for h in missing_hosts:
+            placeholder_rows.append({"host": h, "nic": "-", "iface": "-", "time_range": "-", "peak_time": "-", "%ifutil_peak": None, "%ifutil_avg": None, "pps_peak": None, "anomaly": "critical: Host Not Reachable (no SAR)", "anomaly_count": 1, "intervals": 0, "status": "UNKNOWN", "health": 0, "lldp": ""})
+        if placeholder_rows:
+            cols_ph = ["host","nic","time_range","peak_time","%ifutil_peak","pps_peak","anomaly","anomaly_count","intervals","status","lldp"]
+            def _text_ph(rows, full=False):
+                lines = [f"anomalies: {len(anomalies_all)} (Garuda warn={warn_thr} crit={crit_thr} | host not reachable)"]
+                for an in anomalies_all[:8]:
+                    desc = an.get('desc','')
+                    lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} {an['start']}→{an['end']}")
+                    if desc: lines.append(f"    evidence: {desc[:160]}")
+                return "\n".join(lines)
+            return {"names": cols_ph, "rows": placeholder_rows, "sql": "-- hosts not reachable (no SAR)", "warnings": warnings, "mode":"both", "empty": "hosts not reachable", "record": False, "inline_regs": False, "text": _text_ph, "anomalies": anomalies_all}
         text_fn = None
         if anomalies_all:
             def _text_empty(rows, full=False):
-                lines = [f"anomalies: {len(anomalies_all)} (Garuda warn={warn_thr} crit={crit_thr})"]
-                for an in anomalies_all[:5]:
-                    lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} {an['peak']} {an['metric']} {an['start']}→{an['end']}")
+                lines = [f"anomalies: {len(anomalies_all)} (Garuda warn={warn_thr} crit={crit_thr} | host not reachable)"]
+                for an in anomalies_all[:8]:
+                    desc = an.get('desc','')
+                    trig = f"threshold {crit_thr if an['severity']=='critical' else warn_thr} ({an['severity']})"
+                    lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} trigger {an['peak']} {an['metric']} > {trig} {an['start']}→{an['end']}")
+                    if desc: lines.append(f"    evidence: {desc[:160]}")
                 return "\n".join(lines)
             text_fn = _text_empty
         return {"names": ["host","iface","info"], "rows": [], "sql": "-- no matching SAR intervals", "warnings": warnings, "mode":"both", "empty": "no intervals (narrow window or filter)", "record": False, "inline_regs": False, "text": text_fn, "anomalies": anomalies_all}
@@ -442,6 +497,13 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
         if util_src:
             row["util_src"] = util_src
         all_rows.append(row)
+    # append unreachable-host placeholder rows (robust)
+    for h in missing_hosts:
+        if not any(r.get("host")==h for r in all_rows):
+            all_rows.append({"host": h, "nic": "-", "iface": "-", "time_range": "-", "peak_time": "-", "%ifutil_peak": None, "%ifutil_avg": None, "pps_peak": None, "rxpps_peak": None, "txpps_peak": None, "rxkB_peak": None, "txkB_peak": None, "anomaly": "critical: Host Not Reachable (no SAR)", "anomaly_count": 1, "intervals": 0, "status": "UNKNOWN", "health": 0, "start": "", "end": "", "lldp": ""})
+            # also ensure anomaly inline fallback
+            if (h, "-") not in anom_by_key and anomalies_all:
+                pass
 
     # sort by %util peak desc, then pps desc – most saturated first
     try:
@@ -473,11 +535,16 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
                 table = ""
             lines = [table] if table else []
             if anomalies_:
-                lines.append(f"anomalies: {len(anomalies_)} (Garuda warn={warn_thr_} crit={crit_thr_}; --anomalies-only or --format json for full)")
-                for an in anomalies_[:5]:
-                    lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} {an['peak']} {an['metric']} {an['start']}→{an['end']}")
-                if len(anomalies_) > 5:
-                    lines.append(f"  ... {len(anomalies_)-5} more (see json --format json)")
+                lines.append(f"anomalies: {len(anomalies_)} (Garuda warn={warn_thr_} crit={crit_thr_} | %ifutil warn={warn_thr_}%; bandwidth >{warn_thr_}kB/s @1Gbps; drops/errors >1/s; --format json for full)")
+                for an in anomalies_[:8]:
+                    trig = f"threshold {crit_thr_ if an['severity']=='critical' else warn_thr_} ({an['severity']})"
+                    dur = f"{an.get('duration_min','?')}m" if an.get('duration_min') else ""
+                    desc = an.get('desc','')
+                    lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} trigger {an['peak']} {an['metric']} > {trig} {dur} {an['start']}→{an['end']}")
+                    if desc:
+                        lines.append(f"    evidence: {desc[:160]}")
+                if len(anomalies_) > 8:
+                    lines.append(f"  ... {len(anomalies_)-8} more (see --format json or --anomalies-only)")
             if warnings_:
                 for w in warnings_[:5]:
                     lines.append(f"note: {w}")
@@ -769,6 +836,7 @@ def _resolve_dump(ctx, a):
     arg("--range", dest="range", metavar="RANGE", help="time range (reserved, maps to --since)"),
     arg("--host", dest="host_filter", metavar="HOST", help="filter to one AHV host IP/hostname (supports comma-separated list for 100s hosts, e.g. --host 10.35.140.65 or --host 10.35.140.65,10.35.140.66)"),
     arg("--iface", dest="iface_filter", metavar="IFACE", help="filter to one interface (eth0, br0, tap, etc.)"),
+    arg("--interface", dest="iface_filter", metavar="IFACE", help=argparse.SUPPRESS),
     arg("--speed", dest="speed", metavar="SPEED", help="link speed for util%% (1 Gbps, 10 Gbps, 25 Gbps, 40 Gbps, 100 Gbps; default 1 Gbps)"),
     arg("--threshold", dest="threshold", type=float, metavar="PCT", help="only show where %%ifutil or bandwidth util >= PCT (Garuda warn 80, crit 90; e.g. --threshold 80)"),
     arg("--fail", dest="fail_only_arg", action="store_true", help="only show critical/warning (failed) links – adds LLDP neighbor column"),
