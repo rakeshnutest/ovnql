@@ -1,0 +1,110 @@
+.TH OVNQL-SHOW-PORTS 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show ports \- all OVN logical ports with VM/DHCP/host enrichment
+.SH SYNOPSIS
+.B ovnql show ports
+.RI [ FILTER ]
+.RI [ OPTIONS ]
+.br
+.B ovnql show port
+.I NAME
+.br
+.B ovnql man show ports
+.RI [ --host " HOST] [" --iface " IFACE]"
+.br
+Aliases:
+.BR "show nics" ", " "show nics" " (host NICS/SAR is different: " "show taps" ")"
+.SH DESCRIPTION
+.B show ports
+lists every
+.B Logical_Switch_Port
+(NB) with OVN address, DHCP options, external_ids, SB Chassis (hypervisor that
+owns it), and -- when IDF is available (auto on PC, else
+.BR --with-idf )
+-- VM name (\fBvm_name_for_port\fR), DHCP-assigned IPs, VM/subnet/VPC
+categories and host_ip/cvm_ip/bmc_ip via the chassis→node→cluster map.
+.B show port <name>
+is a record for one port showing switch, gateway, port-groups, address-sets,
+NAT/LB, ACLs (with raw_match) and SB chassis/tunnel details.
+.PP
+Data source is live OVSDB by default ( NB on
+.B unix:/var/run/ovn/ovnnb_db.sock
+and equivalent SB), plus
+.BR --nb-dump / --sb-dump
+text files (including .gz),
+.B --demo
+bundled snapshot, or
+.BR "snapshot FILE" .
+The table is rendered via
+.BR render.py
+or as JSON with
+.BR --json .
+.PP
+This page is deliberately different from
+.BR ovnql-show (7)
+(generic inventory) and
+.BR ovnql-show-sar (7)
+(SAR %ifutil per host/iface).
+.SH OPTIONS
+Shared output flags work with both
+.B ports
+and
+.BR port ;
+per-command flags are:
+.RS
+.TP
+.BI --sw " SWITCH"
+Filter to one logical switch (by name, UUID or CIDR).
+.BR Why :
+narrow to one VLAN/subnet when the full port table is thousands of rows.
+.BR Example :
+.BR "ovnql show ports --sw network_<uuid>" " or " "ovnql show ports --sw 10.0.1.0/24" .
+.TP
+.BI --ip " IP|CIDR|A-B"
+Only ports whose addresses overlap this IP/CIDR/range. Uses
+.BR ip_match() .
+.BR Why :
+find which VM owns an IP, or which ports live on a subnet.
+.BR Example :
+.BR "ovnql show ports --ip 10.0.1.12" .
+.TP
+.B --unbound
+Only VM ports no chassis has claimed.
+.BR Why :
+diagnose schedulable-port / chassis-claim issues.
+.TP
+.B --host HOST
+(Heritage filter for joined view) Filter rows whose SB chassis hostname/IP
+matches
+.IR HOST .
+Not the same as SAR
+.BR --host ;
+this is an IDF hostname filter, not an AHV dump filter.
+.B Example:
+.BR "ovnql show ports --host hv-03" .
+.TP
+.B --host-ip HOST_IP
+Filter by SB tunnel IP of the owning chassis.
+.TP
+.B --vpc ROUTER
+Filter by VPC router name/uuid.
+.RE
+.SH INTERACTIVE
+.nf
+ovnql> show ports --sw my-vlan | grep web
+ovnql> show port port_<uuid> --wide
+ovnql> show ports --ip 10.0.1.12 --json | jq .[].vm
+.fi
+.SH EXAMPLES
+.nf
+ovnql --demo show ports | more
+ovnql --demo show ports --sw network_demo --json
+ovnql show ports --ip 10.35.1.5 --with-idf
+ovnql man show ports --host hv-03 --iface eth0
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show (1),
+.BR ovnql-show-sar (1),
+.BR ovnql-show-port-set (1),
+.BR ovnql-verify-acl (1).

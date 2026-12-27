@@ -35,8 +35,12 @@ class Shell:
             return False
 
     def options(self, words, text):
+        if words and words[0] == "man":
+            # man <topic> completion: topics mirror show's nouns
+            cands = ["show", "show ports", "show sar", "show link saturation", "show tcp loss", "show ping loss", "show latency", "show port_set", "verify acl"]
+            return [c + " " for c in cands if c.startswith(" ".join(words[1:] + [text]) if text else " ".join(words[1:])) or text in c]
         ic = self._is_ic()
-        node = {**forest.FOREST, "mode": None, "format": None, "help": None, "exit": None}
+        node = {**forest.FOREST, "mode": None, "format": None, "help": None, "exit": None, "man": None}
         if words and words[0] in ("mode", "format"):
             opts = MODES if words[0] == "mode" else FORMATS
         else:

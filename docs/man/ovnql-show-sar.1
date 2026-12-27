@@ -1,0 +1,135 @@
+.TH OVNQL-SHOW-SAR 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show sar \- SAR link-health family: saturation, tcp loss, ping loss, latency
+.SH SYNOPSIS
+.B ovnql man show sar
+.I FILTER
+.RI [ OPTIONS ]
+.br
+.B ovnql show link saturation
+.RI [ WINDOW ]
+.RI [ HOST ]
+.RI [ IFACE ]
+.RI [ fail ]
+.RI [ OPTIONS ]
+.br
+.B ovnql show tcp loss | ping loss | latency
+.RI [ WINDOW ]
+.RI [ HOST ]
+.RI [ IFACE ]
+.RI [ fail ]
+.RI [ OPTIONS ]
+.br
+.B man show sar
+requires at least two variables after
+.BR man " (e.g. " "--host HOST --iface IFACE" " or " "HOST IFACE" "); plain " "man show" " without filters is rejected."
+.SH DESCRIPTION
+.B show sar
+is the dump-only SAR link-health family (no SSH to AHV). It reads
+.BR sar " text from " "sa* " dumps via " "sar -f"
+at
+.BR <dump>/ahv_gateway/<host_ip>/files/var/log/sa/sa* " (AHV) and " /var/log/sa/sa* " (PC if present),"
+parses DEV (rxpck/s txpck/s rxkB/s txkB/s rxcmp/s txcmp/s rxmcst/s) and EDEV
+(rxerr/s txerr/s coll/s rxdrop/s txdrop/s txcarr/s rxfram/s rxfifo/s txfifo/s)
+per host/iface with the vendored
+.BR ovnql/sar/parser.py " (Garuda SAR parser) and " ovnql/sar/network_analyzer.py .
+One row per host/iface with %ifutil (pps*MTU/link-speed), pps peak/avg, health
+(100 = OK) and Garuda anomaly flags (warn 80 / crit 90).
+.B --fail
+adds an LLDP peer column via
+.BR host_ovs_dump.dump_lacp() .
+.PP
+This page is intentionally different from
+.BR ovnql-show (1)
+(generic inventory) and
+.BR ovnql-show-ports (1)
+(OVN port table). Filtered views keep the same storage, OOM guards (tail 30k
+lines pre-pandas, tail 2000/nic for detail, RSS soft guard) and autodiscovery
+.RB "(" DEFAULT_DUMP_CANDIDATES
+plus
+.BR $OVNQL_AHV_DUMP "/" $OVNQL_SAR_DUMP );
+they differ only by which anomaly types are kept.
+.SH VARIABLES
+.B man show sar
+and every SAR leaf need at least two filter variables to be useful; call with
+fewer is rejected. Variables work with or without
+.BR -- :
+.RS
+.TP
+.BI --host " HOST"  (also positional " HOST" )
+AHV host IP/hostname; comma-separated for 100s hosts
+.RB "(" "10.35.140.65" " or " "10.35.140.65,10.35.140.66" ")."
+.BR Why :
+scope to one host instead of the whole cluster dump (faster, less output).
+.BR Example :
+.B "ovnql show link saturation --host 10.35.140.65 --iface eth0"
+or bare
+.BR "ovnql show tcp loss 10.35.140.65 eth0" .
+.TP
+.BI --iface " IFACE" " (also " --interface " or positional " IFACE )
+Interface name filter (eth0, br0, tap*, vnet*).
+.B Why:
+isolate a suspect uplink vs tap.
+.B Example:
+.BR "ovnql show link saturation --host 10.35.140.65 --iface eth0" .
+.TP
+.BI --window " WINDOW" " (also " -1h " sugar or " --since/-from/-range )
+Time window like 30m, 1h, 6h, 1d (1m..30d). Shorter = faster parse (fewer sa* files).
+.B Example:
+.BR "ovnql show link saturation -1h --host 10.35.140.65" .
+.TP
+.BI --threshold " PCT"
+Only rows where %ifutil or bandwidth >= PCT. Garuda thresholds warn 80, crit 90 are
+always flagged; this is an extra gate. See
+.BR ovnql-show-link-saturation (1).
+.TP
+.BI --speed " SPEED"
+Link speed for %ifutil (1 Gbps default; 10/25/40/100 Gbps). Only affects %ifutil.
+.TP
+.B fail / --fail
+Only critical/warning rows; adds LLDP column. SAR + tcp/ping/latency family.
+.RE
+.SH FILTERED VIEWS
+.RS
+.TP
+.B show link saturation
+All anomaly types; threshold gates on %ifutil/bandwidth. See dedicated page
+.BR ovnql-show-link-saturation (1).
+.TP
+.B show tcp loss
+Keeps Packet Drops + Error Spike + Packet Flood (EDEV rxdrop/txdrop/rxerr/txerr).
+.TP
+.B show ping loss
+Keeps Packet Drops + Error Spike.
+.TP
+.B show latency
+Keeps Sudden Traffic Drop + Traffic Asymmetry + Bandwidth+Interface Saturation.
+.RE
+.SH EXAMPLES
+.nf
+ovnql man show sar --host 10.35.140.65 --iface eth0
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation -1h --host 10.35.140.65
+ovnql --demo show tcp loss --threshold 80 --host 10.35.140.65 --iface eth0
+ovnql show ping loss fail --host 10.35.140.65 --iface eth0
+ovnql show latency --host 10.35.140.65 --iface br0 -1h --threshold 80 | less
+.fi
+Failed-only variant just adds
+.BR fail :
+.BR "ovnql show link saturation fail --host 10.35.140.65 --iface eth0"
+(same as
+.BR --fail " with LLDP)."
+.SH INTERACTIVE
+.nf
+ovnql> man show sar --host 10.35.140.65 --iface eth0
+ovnql> show link saturation -1h --host 10.35.140.65 --threshold 80 | more
+ovnql> show tcp loss --host 10.35.140.65 --iface eth0 --fail
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show (1),
+.BR ovnql-show-ports (1),
+.BR ovnql-show-link-saturation (1),
+.BR ovnql-show-tcp-loss (1),
+.BR ovnql-show-ping-loss (1),
+.BR ovnql-show-latency (1),
+.BR ovnql-show-port-set (1).

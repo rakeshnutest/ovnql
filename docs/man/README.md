@@ -4,7 +4,10 @@ Previews: `man -l docs/man/ovnql.1` (local, no install). Installed: `sudo cp doc
 
 | Page | Command |
 |------|---------|
-| ovnql.1 | Top-level + global options |
+| ovnql.1 | Top-level + global options (`ovnql man show sar` routes here for SAR) |
+| ovnql-show.1 | `man show` — generic show family (distinct from `man show ports`/`man show sar`) |
+| ovnql-show-ports.1 | `man show ports` — OVN logical ports (distinct) |
+| ovnql-show-sar.1 | `man show sar` — SAR family; needs ≥2 variables e.g. `--host IP --iface IFACE` (distinct) |
 | ovnql-show-link-saturation.1 | `show link saturation` (SAR %ifutil) |
 | ovnql-show-link-saturation-fail.1 | `show link saturation fail` (critical/warning only + LLDP) |
 | ovnql-show-tcp-loss.1 | `show tcp loss` (TCP retrans/drop) |

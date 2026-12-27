@@ -1,6 +1,6 @@
 # ovnql
 
-Read-only `show`/`verify`/`trace`/`sql` and FNS flow verification over OVN Northbound/Southbound — live, dump, or demo. **Docs:** [`docs/cli-reference.md`](docs/cli-reference.md) (full CLI) · man pages `docs/man/*.1` (`man -l docs/man/ovnql-show-link-saturation.1`) · info manual [`docs/info/manual.md`](docs/info/manual.md) · options ref [`docs/info/options-reference.md`](docs/info/options-reference.md) · [`docs/verify-fns-flow.md`](docs/verify-fns-flow.md) (FNS deep dive) · [`docs/design-cadmus-verification.md`](docs/design-cadmus-verification.md) (architecture).
+Read-only `show`/`verify`/`trace`/`sql` and FNS flow verification over OVN Northbound/Southbound — live, dump, or demo. **Docs:** [`docs/cli-reference.md`](docs/cli-reference.md) (full CLI) · man pages `docs/man/*.1` (`ovnql man show sar --host IP --iface IFACE`, `ovnql man show ports --host IP`, `man -l docs/man/ovnql-show-sar.1`) · info manual [`docs/info/manual.md`](docs/info/manual.md) · options ref [`docs/info/options-reference.md`](docs/info/options-reference.md) · [`docs/verify-fns-flow.md`](docs/verify-fns-flow.md) (FNS deep dive) · [`docs/design-cadmus-verification.md`](docs/design-cadmus-verification.md) (architecture).
 
 Read-only `show`/`verify`/`trace` commands and an MCP server over OVN Northbound and Southbound databases. It works against:
 

@@ -1650,9 +1650,12 @@ def main(argv=None):
         if words[:1] == ["handlers"]:
             print("\n".join(forest.tree()))
             return 0
+        if words[:1] == ["man"]:
+            from .man import run_man
+            return run_man(words, opts)
         # `show <flow-entity>` bare lists; `show <entity> get <id>` details – handled in run()
         # align must be checked before generic port_set to keep help/typo guard correct
-        if words and words[0] not in ("snapshot", "mcp") and not _is_show_flow(words) and not _is_verify_port_set(words) and not _is_show_portset_align(words) and not _is_show_port_align(words) and not _is_show_port_set(words):
+        if words and words[0] not in ("snapshot", "mcp", "man") and not _is_show_flow(words) and not _is_verify_port_set(words) and not _is_show_portset_align(words) and not _is_show_port_align(words) and not _is_show_port_set(words):
             # also consider: show port align should not hit forest typo guard
             forest.resolve(words)  # reject typos before connecting
         engine = make_engine(opts)

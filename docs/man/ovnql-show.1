@@ -1,0 +1,137 @@
+.TH OVNQL-SHOW 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show \- read-only inventory: switches, ports, routers, tunnels, hosts and SAR link-health
+.SH SYNOPSIS
+.B ovnql show
+.I NOUN
+.RI [ FILTER ]
+.RI [ OPTIONS ]
+.br
+Common nouns:
+.BR vpc ", " subnet ", " sw ", " ports ", " port ", " acl ", " routes ", " chassis ", " host-ovs ", " lacp ", " link\ saturation ", " tcp\ loss ", " ping\ loss ", " latency ", " port_set
+.br
+.B ovnql show --help
+lists every leaf with one-line help (same as
+.B ovnql handlers
+filtered to
+.BR show ).
+.br
+.B "ovnql man show ports"
+per-port inventory (one row per LSP with VM/DHCP/host enrichment).
+.br
+.B "ovnql man show sar"
+SAR link-health family (at least two filter variables required).
+.SH DESCRIPTION
+.B show
+is the read-only inventory namespace. Every leaf is one row set returned as
+table, JSON, NDJSON or CSV; every row set can be filtered with
+.BR --fields ", " --match ", " --sort ", " --limit
+and paged with
+.B --pager / --no-pager
+(same as
+.BR "show ... | less" ).
+.PP
+Leaves are either OVN-backed (NB/SB OVSDB, live / dump / snapshot / demo) or
+dump-only (AHV host-ovs/lacp/tap + SAR link-health, which never SSH to a host
+and autodiscover
+.BR $OVNQL_AHV_DUMP "/home/nutanix/pc_dump_mini" ).
+IDF enrichment (VM names, DHCP IPs, VPC labels, host_ip/cvm_ip) is auto on
+PC for eligible leaves and opt-in elsewhere via
+.BR --with-idf .
+.PP
+.B show
+alone is incomplete and rejected (\fBman show\fR needs at least two topic
+words after
+.BR man ;
+see
+.B "man show sar"
+and
+.BR "man show ports" ).
+.SH TOPICS
+.TP
+.B show vpc / routers
+VPCs (NB Logical_Routers) and their subnets; IDF shows human names + categories.
+.TP
+.B show sw / subnet
+Switches (Logical_Switches) and their hosts, routers, ACL counts.
+.TP
+.B show ports / port <name>
+All LSPs with VM/DHCP/host columns (IDF) and SB-chassis; single
+.BR "show port <name>"
+is a record with inport/outport NAT/PBR/LB/ACLs.
+.TP
+.B show link saturation
+SAR %ifutil + pps per host/iface (AHV+PC, dump-only, OOM-safe). See
+.BR ovnql-show-link-saturation (1).
+.TP
+.B show tcp loss / ping loss / latency
+Filtered SAR views (same dump, different anomaly types). See
+.BR ovnql-show-tcp-loss (1)
+and siblings.
+.TP
+.B show host-ovs / bridges / lacp / taps
+Per-AHV-host OVS dump readers (no SSH): port→bridge/tap/ofport, bridges with
+active-interfaces, LACP bond mode + LLDP peer, tap/NIC table with RX/TX drops.
+.SH OPTIONS
+Shared output options apply to every
+.B show
+leaf (see
+.BR ovnql (1)).
+Selected per-leaf flags:
+.RS
+.TP
+.B --host HOST
+Filter to one or several AHV host IPs (comma-separated, e.g.
+.BR "--host 10.35.140.65" ).
+SAR leaves + host-ovs family.
+.BR Example :
+.B "ovnql show link saturation --host 10.35.140.65"
+shows only that AHV host.
+.TP
+.B --iface IFACE
+Filter to one interface (eth0, br0, tap*). SAR + tap/bridges family.
+.B Example:
+.B "ovnql show taps --iface eth0"
+or
+.BR "ovnql show link saturation --iface tap0" .
+.TP
+.B --threshold PCT
+Only rows with metric >= PCT. SAR family (warn 80, crit 90; see per-leaf page).
+.TP
+.B --fail / fail
+Only critical/warning rows; adds LLDP column (SAR family).
+.TP
+.BR --ahv-dump " DIR"
+Dump dir with
+.BR ahv_gateway/<host>/files/var/log/sa/sa* .
+Autodiscovered via
+.B DEFAULT_DUMP_CANDIDATES
+and
+.BR $OVNQL_AHV_DUMP .
+.RE
+.SH INTERACTIVE
+In the
+.B ovnql
+shell (
+.B "ovnql" with no command
+) every
+.B show
+command supports pipes:
+.BR "show ports | grep foo" ", " "show port_set --fail | less" ", " "show link saturation -1h --threshold 80 | more" .
+.SH EXAMPLES
+.nf
+ovnql --demo show ports | more
+ovnql --demo show port port_<uuid>
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation -1h
+ovnql --ahv-dump /tmp/pc_dump_mini show tcp loss --threshold 80
+ovnql man show ports      # different from man show / man show sar
+ovnql man show sar --host 10.35.140.65 --iface eth0
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-ports (1),
+.BR ovnql-show-sar (1),
+.BR ovnql-show-link-saturation (1),
+.BR ovnql-show-tcp-loss (1),
+.BR ovnql-show-ping-loss (1),
+.BR ovnql-show-latency (1).
