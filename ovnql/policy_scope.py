@@ -389,40 +389,106 @@ def _vlan_vnic_project(vnic_uuid: str, idf: Dict) -> str:
         pass
     return ZERO
 
+def _row_is_shared(row: dict) -> bool:
+    """Mirror flow._shared_str: True if global/shared."""
+    if not isinstance(row, dict):
+        return True
+    if "shared_with_all_projects" in row:
+        v = row.get("shared_with_all_projects")
+        if isinstance(v, bool):
+            return bool(v)
+        if v in (0, 1, "0", "1"):
+            return str(v) == "1"
+        if isinstance(v, str) and v.lower() in ("true", "false"):
+            return v.lower() == "true"
+    puuid = (row.get("project_uuid") or row.get("project_id") or row.get("project_ext_id") or "").strip().lower()
+    if not puuid or puuid == ZERO:
+        return True
+    return False
+
 def project_allows_vnic(vnic_uuid: str, project_uuid: str, idf: Dict) -> Tuple[bool, str]:
-    if not project_uuid or project_uuid == ZERO or project_uuid.lower() == ZERO:
-        # Global policy: allow only global VNICs (exclude project-specific VLAN/VPC)
-        vpc = vnic_vpc_uuid(vnic_uuid, idf)
-        if not vpc:
-            # VLAN path – check heuristic project
-            vlan_proj = _vlan_vnic_project(vnic_uuid, idf)
-            if vlan_proj != ZERO:
-                return False, f"project=GLOBAL -> deny (VLAN VNIC is proj {vlan_proj[:8]})"
-            return True, "project=GLOBAL -> allow VLAN global"
-        # VPC path – check VPC owner
-        avn = (idf.get("atlas_virtual_network_by_uuid") or {}).get(vpc) or (idf.get("atlas_virtual_network_by_uuid") or {}).get(vpc.lower()) or {}
-        owner = str(avn.get("project_uuid") or avn.get("project_id") or "").strip()
-        if owner and owner.lower() != ZERO:
-            return False, f"project=GLOBAL -> deny (VPC {vpc[:8]} owned by {owner[:8]})"
-        return True, "project=GLOBAL -> allow global VPC"
-    # Non-zero project (e.g. 95657a0f proj1)
-    vpc = vnic_vpc_uuid(vnic_uuid, idf)
-    if not vpc:
+    """Project filter for port_set membership: consider ALL project params.
+
+    Uses vnic_detail (VM + VPC + subnet projects) and shared_with.
+    Match if policy project == any of the port's projects (VM/VPC/subnet)
+    or the port is shared_with that project (shared=True => visible to All,
+    which for now we treat as global wildcard). Mirrors the Java
+    find_common_projects resolved ∪ VPC ∪ subnet ∪ VM but with shared support.
+
+    Global policy (ZERO) allows only global/shared VNICs.
+    """
+    vd = vnic_detail(vnic_uuid, idf)
+    vm_projs = [str(p).lower() for p in (vd.get("vm_projects") or []) if p]
+    vpc_projs = [str(p).lower() for p in (vd.get("vpc_projects") or []) if p]
+    subnet_projs = [str(p).lower() for p in (vd.get("subnet_projects") or []) if p]
+    all_vnic_projs = set(vm_projs + vpc_projs + subnet_projs)
+
+    # Also infer shared status from underlying rows (if any entity is shared, VNIC is visible to all)
+    # Check raw rows for explicit shared flag
+    is_shared = False
+    try:
+        vm_uuid = vd.get("vm_uuid") or ""
+        if vm_uuid:
+            vm_raw = (idf.get("vm_by_uuid") or {}).get(vm_uuid) or (idf.get("vm_by_uuid") or {}).get(vm_uuid.lower()) or {}
+            if _row_is_shared(vm_raw):
+                # VM global means VM side not restrictive; but we check all entities below
+                pass
+        vpc_uuid = vd.get("vpc_uuid") or ""
+        if vpc_uuid:
+            avn = (idf.get("atlas_virtual_network_by_uuid") or {}).get(vpc_uuid) or (idf.get("atlas_virtual_network_by_uuid") or {}).get(vpc_uuid.lower()) or {}
+            if _row_is_shared(avn):
+                is_shared = True
+        subnet_uuid = vd.get("subnet_uuid") or ""
+        if subnet_uuid:
+            vn = (idf.get("virtual_network_by_uuid") or {}).get(subnet_uuid) or (idf.get("virtual_network_by_uuid") or {}).get(subnet_uuid.lower()) or {}
+            if _row_is_shared(vn):
+                is_shared = True
+        # Also check atlas_port itself
+        ap = None
+        for cand in (idf.get("atlas_port_by_uuid") or {}).values():
+            if (cand.get("virtual_nic_uuid") or "").lower() == vnic_uuid.lower():
+                ap = cand
+                break
+        if ap and _row_is_shared(ap):
+            is_shared = True
+    except Exception:
+        pass
+    # Fallback: if no projects at all, treat as global/shared
+    if not all_vnic_projs:
+        is_shared = True
+
+    pol = (project_uuid or "").strip().lower()
+    is_global = not pol or pol == ZERO
+
+    if is_global:
+        # Global policy: allow only global/shared VNICs (exclude project-specific)
+        if is_shared and not all_vnic_projs:
+            return True, "project=GLOBAL -> allow global/shared VNIC"
+        if all_vnic_projs:
+            # if VNIC has any concrete project, GLOBAL denies (unless shared wildcard)
+            # shared VNICs were already handled; here deny project-specific
+            return False, f"project=GLOBAL -> deny (VNIC projects {sorted(all_vnic_projs)[:2]} not global)"
+        # also check old VLAN heuristic for backward compat
         vlan_proj = _vlan_vnic_project(vnic_uuid, idf)
-        if vlan_proj.lower() == project_uuid.lower():
-            return True, f"project={project_uuid[:8]} -> allow (VLAN VNIC proj {vlan_proj[:8]})"
-        return False, f"project={project_uuid[:8]} -> deny (VLAN VNIC proj {vlan_proj[:8] or 'global'})"
-    avn = (idf.get("atlas_virtual_network_by_uuid") or {}).get(vpc) or (idf.get("atlas_virtual_network_by_uuid") or {}).get(vpc.lower()) or {}
-    owner = str(avn.get("project_uuid") or avn.get("project_id") or "").strip()
-    if owner:
-        if owner.lower() == project_uuid.lower():
-            return True, f"project={project_uuid[:8]} -> allow (VPC {vpc[:8]} owned)"
-        return False, f"project={project_uuid[:8]} -> deny (VPC {vpc[:8]} owned by {owner[:8]})"
-    # No owner but project non-zero – fall back to VLAN heuristic for consistency
+        if vlan_proj != ZERO:
+            return False, f"project=GLOBAL -> deny (VLAN VNIC is proj {vlan_proj[:8]})"
+        return True, "project=GLOBAL -> allow global VPC/VLAN"
+
+    # Non-zero project policy
+    # Match if policy project in any of VM/VPC/subnet projects
+    if pol in all_vnic_projs:
+        src = "VM" if pol in vm_projs else ("VPC" if pol in vpc_projs else "subnet")
+        return True, f"project={project_uuid[:8]} -> allow (VNIC {src} project {pol[:8]})"
+    # Shared: port is shared_with that project (shared=True => visible to all)
+    if is_shared:
+        return True, f"project={project_uuid[:8]} -> allow (VNIC shared/visible to All, matches {pol[:8]})"
+    # Fallback to VLAN heuristic (lab-specific)
     vlan_proj = _vlan_vnic_project(vnic_uuid, idf)
-    if vlan_proj.lower() == project_uuid.lower():
-        return True, f"project={project_uuid[:8]} -> allow (no VPC owner, VLAN proj match)"
-    return True, f"project={project_uuid[:8]} -> allow (no VPC project in IDF; scope governs)"
+    if vlan_proj.lower() == pol:
+        return True, f"project={project_uuid[:8]} -> allow (VLAN heuristic proj {vlan_proj[:8]})"
+    if not all_vnic_projs and is_shared:
+        return True, f"project={project_uuid[:8]} -> allow (no VNIC project in IDF; scope governs)"
+    return False, f"project={project_uuid[:8]} -> deny (VNIC projects {sorted(all_vnic_projs)[:2] or ['global']} mismatch; shared_with does not include {pol[:8]})"
 
 # ---------------------------------------------------------------------------
 # Full Neo4j-style evaluation (VM+IP trace)
