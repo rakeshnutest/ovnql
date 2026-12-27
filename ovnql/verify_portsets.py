@@ -537,9 +537,9 @@ def verify_port(port_name, idf, engine=None):
     expected_set=set()
     reason_extra=""
     if policies_raw:
-        # build eg_map from entity groups if present
+        # build eg_map from entity groups if present — must match validate_port_sets.py:
+        # Kube 3,4,5,6 (kKubeClusterByUuid etc) ; Address 7,8,9 (kAddressGroupByUuid etc)
         eg_map={}
-        # try to collect from _raw entity groups
         for eg_row in (idf.get("_raw") or {}).get("network_entity_group") or []:
             uid=str(eg_row.get("uuid") or eg_row.get("ext_id") or "").strip().lower()
             if not uid or not UUID_RE.fullmatch(uid): continue
@@ -553,8 +553,8 @@ def verify_port(port_name, idf, engine=None):
                 else:
                     try:
                         n=int(t)
-                        if n in (8,9,10): addr=True
-                        elif n in (4,5,6,7): kube=True
+                        if n in (7,8,9): addr=True
+                        elif n in (3,4,5,6): kube=True
                     except: pass
             if addr or kube: eg_map[uid]={"address":addr,"kube":kube}
         zk=fetch_unique_uuids()
@@ -659,10 +659,9 @@ def verify_port(port_name, idf, engine=None):
 # --- new: collect all expected port-sets with provenance + verify port_set ---
 
 def _build_eg_map(idf):
-    # On this PC, enum 7 is used for VM category EGs (pc1_secured_ag_eg1), not Kube.
-    # Kube is 4,5,6 only; 7 was incorrectly mapped and hid the secured_group port-set (54ac).
-    EG_KUBE = {4, 5, 6}
-    EG_ADDR = {8, 9, 10}
+    # Must match panacea validate_port_sets.py: Kube 3,4,5,6  Address 7,8,9
+    EG_KUBE = {3, 4, 5, 6}
+    EG_ADDR = {7, 8, 9}
     eg_map={}
     for eg_row in (idf.get("_raw") or {}).get("network_entity_group") or []:
         uid=str(eg_row.get("uuid") or eg_row.get("ext_id") or "").strip().lower()
@@ -933,7 +932,9 @@ def collect_all_port_sets(idf):
                 eg_details = [_eg_human(r, idf) for r in refs]
                 # Collect address_set vs port_set filter label
                 filt = "port_set" if comp.get("kind") == "port_set" else comp.get("kind") or "port_set"
-                scope_detail = _policy_scope_detail(scope, policy_vpc_uuids(pol), policy_scope_refs(pol), idf, unique_uuid)
+                vpc_uuids_cur = policy_vpc_uuids(pol)
+                scope_refs_cur = policy_scope_refs(pol)
+                scope_detail = _policy_scope_detail(scope, vpc_uuids_cur, scope_refs_cur, idf, unique_uuid)
                 pdb_rows, pdb_summ = _policydb_for_rule(rule_uuid)
                 prov={
                     "policy_name": policy_name,
@@ -962,6 +963,8 @@ def collect_all_port_sets(idf):
                     "kind": comp.get("kind") or "port_set",
                     "policydb_rows": pdb_rows,
                     "policydb_summary": pdb_summ,
+                    "policy_vpc_uuids": vpc_uuids_cur,
+                    "policy_scope_refs": scope_refs_cur,
                 }
                 provenance_map.setdefault(low, []).append(prov)
         # flex extra selectors
@@ -1013,6 +1016,8 @@ def collect_all_port_sets(idf):
                     "kind": "port_set",
                     "policydb_rows": pdb_rows2,
                     "policydb_summary": pdb_summ2,
+                    "policy_vpc_uuids": vpc_uuids,
+                    "policy_scope_refs": scope_refs,
                 }
                 provenance_map.setdefault(low, []).append(prov)
     return {"expected": expected, "expected_set": expected_set, "provenance_map": provenance_map, "reason_extra": reason_extra, "vlan_uuid": vlan_uuid, "global_uuid": global_uuid, "eg_map": eg_map}

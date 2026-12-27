@@ -457,11 +457,16 @@ def portset(ctx, a):
         - EG refs that resolve to VM-category EGs
         - EG refs that resolve to address-group EGs (include/exclude IP blocks)
         - Empty entity_type ("" ) with EG refs (common for App secured_group)
+
+        Scope/project filtering is delegated to ovnql.policy_scope (separate file).
+        Returns (expected_nics, note, filter_detail) where filter_detail contains
+        per-VNIC how-it-filtered traces for VM and IP paths separately so the
+        caller can render \"VM+IP how it filtered\".
         """
         etype = (prov.get("entity_type") or "").upper()
         refs = prov.get("refs") or []
         if not refs:
-            return [], "allow_any (empty refs – expected nics not enumerable, check flex per-VPC hashing)"
+            return [], "allow_any (empty refs – expected nics not enumerable, check flex per-VPC hashing)", {}
 
         def _is_category_uuid(cid):
             return bool((idf.get("category_by_uuid") or {}).get(cid) or (idf.get("category_by_uuid") or {}).get(str(cid).lower()))
@@ -482,8 +487,25 @@ def portset(ctx, a):
                     if ref_set.issubset(cats):
                         expected.add(vnic_uuid)
                 if expected:
-                    return sorted(expected), ""
-                return [], "no vnic matched category filter (check VM+VPC+subnet categories closure)"
+                    # Apply scope/project filtering (FQDN-first, then scope+project)
+                    try:
+                        from ..policy_scope import filter_vnics_with_trace
+                        scope_str = prov.get("scope") or ""
+                        vpc_uuids = prov.get("policy_vpc_uuids") or prov.get("scope_vpc_uuids") or []
+                        scope_refs = prov.get("policy_scope_refs") or prov.get("scope_refs") or []
+                        project = prov.get("project_uuid") or "00000000-0000-0000-0000-000000000000"
+                        raw_sorted = sorted(expected)
+                        filt = filter_vnics_with_trace(raw_sorted, scope_str, vpc_uuids, scope_refs, project, idf)
+                        note = ""
+                        if filt.get("denied"):
+                            note = "; ".join(f"{d['vnic'][:8]}:{d['reason']}" for d in filt["denied"][:3])
+                            if len(filt["denied"]) > 3:
+                                note += f" (+{len(filt['denied'])-3} more filtered)"
+                        detail = {"raw_candidates": raw_sorted, "filter_trace": filt.get("trace") or [], "filter_denied": filt.get("denied") or [], "vm_ip_path": "VM-category+scope+project"}
+                        return filt.get("allowed") or [], note, detail
+                    except Exception as e:
+                        return sorted(expected), f"filter error: {e}", {"raw_candidates": sorted(expected)}
+                return [], "no vnic matched category filter (check VM+VPC+subnet categories closure)", {}
             # direct VM UUIDs
             out = []
             for vm_uuid in refs:
@@ -493,10 +515,26 @@ def portset(ctx, a):
                         if v:
                             out.append(v)
             if out:
-                return sorted(set(out)), ""
+                try:
+                    from ..policy_scope import filter_vnics_with_trace
+                    scope_str = prov.get("scope") or ""
+                    vpc_uuids = prov.get("policy_vpc_uuids") or prov.get("scope_vpc_uuids") or []
+                    scope_refs = prov.get("policy_scope_refs") or prov.get("scope_refs") or []
+                    project = prov.get("project_uuid") or "00000000-0000-0000-0000-000000000000"
+                    raw_sorted = sorted(set(out))
+                    filt = filter_vnics_with_trace(raw_sorted, scope_str, vpc_uuids, scope_refs, project, idf)
+                    note = ""
+                    if filt.get("denied"):
+                        note = "; ".join(f"{d['vnic'][:8]}:{d['reason']}" for d in filt["denied"][:3])
+                        if len(filt["denied"]) > 3:
+                            note += f" (+{len(filt['denied'])-3} more filtered)"
+                    detail = {"raw_candidates": raw_sorted, "filter_trace": filt.get("trace") or [], "filter_denied": filt.get("denied") or [], "vm_ip_path": "VM-direct+scope+project"}
+                    return filt.get("allowed") or [], note, detail
+                except Exception as e:
+                    return sorted(set(out)), f"filter error: {e}", {"raw_candidates": sorted(set(out))}
             if any_category:
-                return [], "no vnic matched category filter"
-            return sorted(set(out)), ""
+                return [], "no vnic matched category filter", {}
+            return sorted(set(out)), "", {}
 
         # Case 2: EG or empty entity_type (common for App secured_group -> EG)
         if etype in ("EG", "K_EG", "", "ADDRESS_GROUP", "SUBNET", "VPC", "KSUBNET", "KVPC") or not etype:
@@ -587,16 +625,38 @@ def portset(ctx, a):
                 else:
                     notes.append(f"EG {eg_uuid[:8]} refs not resolvable (neither AG nor category)")
             if expected:
-                return sorted(expected), ""
+                # Apply scope/project filtering via separate module; keep VM vs IP path visible
+                try:
+                    from ..policy_scope import filter_vnics_with_trace
+                    scope_str = prov.get("scope") or ""
+                    vpc_uuids = prov.get("policy_vpc_uuids") or prov.get("scope_vpc_uuids") or []
+                    scope_refs = prov.get("policy_scope_refs") or prov.get("scope_refs") or []
+                    project = prov.get("project_uuid") or "00000000-0000-0000-0000-000000000000"
+                    # Tag candidates by path for visibility before filtering
+                    raw_sorted = sorted(expected)
+                    # Build path hints: which candidates came from VM-category vs IP path
+                    # For now we tag all as EG-derived; caller can split via trace
+                    filt = filter_vnics_with_trace(raw_sorted, scope_str, vpc_uuids, scope_refs, project, idf)
+                    # filt has allowed/denied/trace – trace contains per-VNIC VM_IP how it filtered
+                    if filt.get("denied"):
+                        note = "; ".join(f"{d['vnic'][:8]}:{d['reason']}" for d in filt["denied"][:3])
+                        if len(filt["denied"]) > 3:
+                            note += f" (+{len(filt['denied'])-3} more filtered)"
+                    else:
+                        note = ""
+                    detail = {"raw_candidates": raw_sorted, "filter_trace": filt.get("trace") or [], "filter_denied": filt.get("denied") or [], "vm_ip_path": "EG->VM/IP" + ("+scope+project" if scope_str or project else "")}
+                    return filt.get("allowed") or [], note, detail
+                except Exception as e:
+                    return sorted(expected), f"filter error: {e}", {"raw_candidates": sorted(expected)}
             # distinguish address vs category empty
             if has_address_eg:
-                return [], "no port matched address-group filter (check AG blocks vs atlas_port IPs)"
+                return [], "no port matched address-group filter (check AG blocks vs atlas_port IPs)", {}
             if has_category_eg:
-                return [], "no VM matched EG category filter (check allowed/except vs vm_categories)"
+                return [], "no VM matched EG category filter (check allowed/except vs vm_categories)", {}
             if notes:
-                return [], "; ".join(notes)
-            return [], "EG filter not resolvable – expected nics not enumerable"
-        return [], f"entity_type {etype} – expected nics not applicable (not VM)"
+                return [], "; ".join(notes), {}
+            return [], "EG filter not resolvable – expected nics not enumerable", {}
+        return [], f"entity_type {etype} – expected nics not applicable (not VM)", {}
 
     # Determine mode: is `a.name` a port_set or a port?
     target = (a.name or "").strip()
@@ -641,7 +701,9 @@ def portset(ctx, a):
             all_expected = set()
             notes = []
             for prov in provs:
-                exp, note = _expected_nics_for_prov(prov)
+                ret = _expected_nics_for_prov(prov)
+                exp = ret[0] if ret else []
+                note = ret[1] if len(ret) > 1 else ""
                 if exp:
                     all_expected.update(exp)
                 if note:
@@ -834,7 +896,9 @@ def portset(ctx, a):
         all_expected = set()
         notes = []
         for prov in provs:
-            exp, note = _expected_nics_for_prov(prov)
+            ret = _expected_nics_for_prov(prov)
+            exp = ret[0] if ret else []
+            note = ret[1] if len(ret) > 1 else ""
             if exp:
                 all_expected.update(exp)
             if note:
@@ -842,8 +906,6 @@ def portset(ctx, a):
         expected_list = sorted(all_expected)
         atlas_set = set(atlas_nics)
         exp_set = set(expected_list) if expected_list else set()
-        # verdict: expected_list is authoritative when computable (including empty set = 0 members)
-        # atlas 1 expected 1 should PASS and be shown correctly; atlas 0 expected 0 should PASS
         if expected_list:
             missing = sorted(exp_set - atlas_set)
             extra = sorted(atlas_set - exp_set)
