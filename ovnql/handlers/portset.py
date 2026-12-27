@@ -961,64 +961,140 @@ def portset(ctx, a):
             "extra": r["extra"],
         })
 
+    # --- helpers for detailed single-port_set rendering (matches validate_port_sets spec) ---
+    def _plain(v):
+        if v is None:
+            return "-"
+        if isinstance(v, list):
+            return ", ".join(str(x) for x in v) if v else "-"
+        return str(v)
+
+    def _fmt_single_prov(prov, prefix="    "):
+        lines = []
+        flavor = "FLEX" if prov.get("is_flex") else "APP"
+        hash_path = "FLEX: MD5(Salus+unique_uuid+body)" if prov.get("is_flex") else "APP: uuid5(unique_uuid, body)"
+        sd = prov.get("scope_detail") or {}
+        scope_label = sd.get("label") or prov.get("scope") or ""
+        # how calculated line
+        lines.append(f"{prefix}how calculated: [{flavor} -> {flavor}: {hash_path.split(': ',1)[-1] if ': ' in hash_path else hash_path}] policy {prov.get('policy_name')} ({prov.get('policy_uuid')})  rule {prov.get('rule_kind')} {prov.get('rule_uuid')}  entity_type={prov.get('entity_type') or '-'} refs={prov.get('refs')}")
+        # scope VPCs
+        vpc_names = sd.get("vpc_names") or []
+        if vpc_names:
+            lines.append(f"{prefix}  scope VPCs: {', '.join(vpc_names)}")
+        elif sd.get("scope_ref_names"):
+            lines.append(f"{prefix}  scope VPCs: {', '.join(sd['scope_ref_names'])}  (VPC category)")
+        # inbound/outbound + action + services
+        direction = prov.get("direction") or ""
+        dir_human = _fmt_direction(direction)
+        action_s = _fmt_action(prov.get("action"))
+        svc_s = _fmt_services(prov.get("services") or [])
+        lines.append(f"{prefix}  inbound/outbound: {dir_human}  action: {action_s}  services: {svc_s}")
+        # rule components
+        for c in (prov.get("all_rule_components") or []):
+            role = c.get("role") or "-"
+            # human label for role
+            if role in ("secured_group", "first_secured_group", "second_secured_group"):
+                role_label = f"{role} (secured entity)"
+            elif role in ("endpoint", "src_endpoint", "dest_endpoint"):
+                if direction == "kIn":
+                    role_label = f"{role} (inbound peer)"
+                elif direction == "kOut":
+                    role_label = f"{role} (outbound peer)"
+                else:
+                    role_label = f"{role} (peer)"
+            elif role == "isolation_group":
+                role_label = f"{role} (isolation group)"
+            else:
+                role_label = role
+            lines.append(f"{prefix}  rule component role={role_label} entity_type={c.get('entity_type') or '-'} kind={c.get('kind') or '-'} refs={c.get('refs') or []}")
+            if c.get("port_set"):
+                lines.append(f"{prefix}    -> port_set hash: {c.get('port_set')}")
+            for ed in (c.get("eg_details") or []):
+                if ed.get("is_category"):
+                    lines.append(f"{prefix}    category: {ed.get('name') or ed.get('uuid')}")
+                else:
+                    if ed.get("name") and ed.get("name") != "UNKNOWN":
+                        lines.append(f"{prefix}    EG: {ed.get('name')} allowed={ed.get('allowed_names') or ed.get('allowed_refs') or '-'} except={ed.get('except_names') or ed.get('except_refs') or '-'}")
+                        for ab in (ed.get("allowed_address_blocks") or ed.get("address_blocks") or []):
+                            lines.append(f"{prefix}      AG (allowed): {ab.get('name') or ab.get('uuid')} blocks={ab.get('blocks')}")
+                        for ab in (ed.get("except_address_blocks") or []):
+                            lines.append(f"{prefix}      AG (except): {ab.get('name') or ab.get('uuid')} blocks={ab.get('blocks')}")
+        # also show EG details for hashing component if not already covered
+        # (kept for backward compat – primary eg_details already in all_rule_components)
+        return lines
+
+    def _fmt_vnic_block(vnic_uuid, atlas_set, expected_set):
+        d = _full_vnic_detail(vnic_uuid)
+        lines = []
+        lines.append(f"      vnic {d['vnic']}")
+        lines.append(f"        vm: {d.get('vm') or '-'}  vm_uuid: {d.get('vm_uuid') or '-'}  port: {d.get('port') or '-'}")
+        mac = d.get("mac") or ""
+        ips = d.get("ips") or []
+        if mac:
+            lines.append(f"        mac: {mac}  ips: {', '.join(ips) if ips else '-'}")
+        else:
+            lines.append(f"        ips: {', '.join(ips) if ips else '-'}")
+        lines.append(f"        VM_cat: {', '.join(d.get('vm_categories') or []) or '-'}")
+        if d.get("subnet_name") or d.get("subnet_uuid"):
+            lines.append(f"        subnet: {d.get('subnet_name') or '-'}  cidr: {d.get('subnet_cidr') or '-'}  uuid: {d.get('subnet_uuid') or '-'}")
+            lines.append(f"        subnet_cat: {', '.join(d.get('subnet_categories') or []) or '-'}")
+        if d.get("vpc_name") or d.get("vpc_uuid"):
+            lines.append(f"        VPC: {d.get('vpc_name') or '-'}  uuid: {d.get('vpc_uuid') or '-'}")
+            lines.append(f"        VPC_cat: {', '.join(d.get('vpc_categories') or []) or '-'}")
+        for ag in (d.get("address_groups") or []):
+            lines.append(f"        address_group: {ag.get('name') or ag.get('uuid')} blocks={', '.join(ag.get('blocks') or [])}")
+        # presence marker
+        if vnic_uuid in expected_set and vnic_uuid in atlas_set:
+            lines.append(f"        → present in expected and in atlas ✓")
+        elif vnic_uuid in expected_set and vnic_uuid not in atlas_set:
+            lines.append(f"        → present in expected, missing in atlas ✗")
+        elif vnic_uuid in atlas_set and vnic_uuid not in expected_set:
+            lines.append(f"        → present in atlas, missing in expected ✗")
+        else:
+            lines.append(f"        → not in expected nor atlas")
+        return lines
+
     def _text_global(rows, full=False):
         from ..render import cell
         lines = []
         if target and len(all_ps_rows) == 1:
             r = all_ps_rows[0]
-            lines.append("─" * 88)
             lines.append(f"{r['port_set']} ({r['port_set_name'] or 'no name'}): {r['verdict']}  atlas {len(r['atlas_nics'])} nics  expected {len(r['expected_nics'])} nics")
             for prov in r["provenance"][:3]:
-                flavor = "FLEX" if prov.get("is_flex") else "APP"
-                hash_path = "FLEX: MD5(Salus+unique_uuid+body)" if prov.get("is_flex") else "APP: uuid5(unique_uuid, body)"
-                sd = prov.get("scope_detail") or {}
-                scope_label = sd.get("label") or prov.get("scope")
-                lines.append(f"  how calculated: [{flavor} -> {hash_path}]")
-                lines.append(f"    policy: {prov.get('policy_name')} ({prov.get('policy_uuid')})  scope {prov.get('scope')} -> {scope_label}  unique_uuid={cell(prov.get('unique_uuid') or sd.get('unique_uuid') or '', True)}  project={prov.get('project_uuid')}")
-                lines.append(f"    rule: {prov.get('rule_kind')} {prov.get('rule_uuid')}  entity_type={prov.get('entity_type')}  refs={prov.get('refs')}")
-                lines.extend(_fmt_policydb(prov, prefix="    "))
-                lines.extend(_fmt_prov_extra(prov, prefix="    "))
+                lines.extend(_fmt_single_prov(prov, prefix="    "))
                 if want_prompt and prov.get("body"):
                     b = prov["body"]
                     if len(b) > 400:
                         b = b[:400] + "…"
-                    lines.append(f"    hash body: {b}")
+                    lines.append(f"      hash body: {b}")
+                lines.extend(_fmt_policydb(prov, prefix="      "))
             if len(r["provenance"]) > 3:
-                lines.append(f"  (+{len(r['provenance'])-3} more provenances)")
-            lines.append(f"  expected nics ({len(r['expected_nics'])}): {cell(r['expected_nics'], True)}")
+                lines.append(f"    (+{len(r['provenance'])-3} more provenances)")
+            lines.append(f"    expected nics ({len(r['expected_nics'])}): {r['expected_nics']}")
             if r["expected_note"]:
-                lines.append(f"    note: {r['expected_note']}")
+                lines.append(f"      note: {r['expected_note']}")
             if r["expected_nics"]:
-                lines.append(f"    expected details – Full VM details:")
                 _atlas_set = set(r["atlas_nics"])
+                _exp_set = set(r["expected_nics"])
                 for v in r["expected_nics"]:
-                    h = _full_vnic_detail(v)
-                    lines.extend(_fmt_full_vnic(h, prefix="      "))
-                    if v in _atlas_set:
-                        lines.append(f"        → present in expected and in atlas ✓")
-                    else:
-                        lines.append(f"        → present in expected, missing in atlas ✗")
+                    lines.extend(_fmt_vnic_block(v, _atlas_set, _exp_set))
                     lines.append("")
             if r["verdict"] == "FAIL":
                 if r["missing"]:
-                    lines.append(f"  missing in atlas ({len(r['missing'])}): {cell(r['missing'], True)}")
+                    lines.append(f"      FAIL: missing in atlas ({len(r['missing'])}): {r['missing']}")
                     for v in r["missing"]:
-                        h = _full_vnic_detail(v)
-                        lines.extend(_fmt_full_vnic(h, prefix="    "))
-                        lines.append(f"        → present in expected, missing in atlas ✗")
+                        lines.extend(_fmt_vnic_block(v, set(r["atlas_nics"]), set(r["expected_nics"])))
                         lines.append("")
                 if r["extra"]:
-                    lines.append(f"  extra in atlas   ({len(r['extra'])}): {cell(r['extra'], True)}")
+                    lines.append(f"      FAIL: extra in atlas   ({len(r['extra'])}): {r['extra']}")
                     for v in r["extra"]:
-                        h = _full_vnic_detail(v)
-                        lines.extend(_fmt_full_vnic(h, prefix="    "))
-                        lines.append(f"        → present in atlas, missing in expected ✗")
+                        lines.extend(_fmt_vnic_block(v, set(r["atlas_nics"]), set(r["expected_nics"])))
                         lines.append("")
                 if r["reason"]:
-                    lines.append(f"  reason: {r['reason']}")
-                lines.append(f"  conclusion: FAIL – see missing/extra above  atlas {len(r['atlas_nics'])} expected {len(r['expected_nics'])}")
+                    lines.append(f"      reason: {r['reason']}")
+                lines.append(f"    conclusion: FAIL  atlas {len(r['atlas_nics'])} expected {len(r['expected_nics'])}")
             else:
-                lines.append(f"  conclusion: PASS  atlas {len(r['atlas_nics'])} expected {len(r['expected_nics'])}")
+                lines.append(f"    conclusion: PASS  atlas {len(r['atlas_nics'])} expected {len(r['expected_nics'])} for both atlas failure or idf failure")
             if want_prompt:
                 for prov in r["provenance"][:1]:
                     _uniq = prov.get("unique_uuid") or ""
@@ -1026,23 +1102,23 @@ def portset(ctx, a):
                     _etype = prov.get("entity_type") or ""
                     _proj = prov.get("project_uuid") or ""
                     _is_flex = bool(prov.get("is_flex"))
-                    lines.append(f"  hash fn: generate_port_set_id({repr(_etype)}, {repr(_refs)}, {repr(_uniq)}, {repr(_proj)}, is_flex={_is_flex})")
+                    lines.append(f"    hash fn: generate_port_set_id({repr(_etype)}, {repr(_refs)}, {repr(_uniq)}, {repr(_proj)}, is_flex={_is_flex})")
                 lines.append("")
-                lines.append("  --- hash function (copy-paste) ---")
-                lines.append("  ZERO='00000000-0000-0000-0000-000000000000'; SALUS='Salus'")
-                lines.append("  def generate_port_set_id(entity_type, refs, unique_uuid, project_uuid=None, is_flex=False):")
-                lines.append("      import uuid as uuid_lib, hashlib, re; ZERO='00000000-0000-0000-0000-000000000000'; SALUS='Salus'")
-                lines.append("      refs=list(refs or [])")
-                lines.append("      if not unique_uuid: return '', ''")
-                lines.append("      if is_flex:")
-                lines.append("          body='['+' '.join(sorted(refs))+']'; body=re.sub(r\"'[a-z0-9A-Z\\-]+'\", lambda m:'u'+m.group(0), body)")
-                lines.append("          s={'VM':'kVM','SUBNET':'kSubnet','VPC':'kVPC'}.get(entity_type); body=body+':'+s if entity_type and entity_type not in ('VM','EG') and s else body")
-                lines.append("          if project_uuid and project_uuid!=ZERO: body=body+':project:'+project_uuid")
-                lines.append("          return str(uuid_lib.UUID(bytes=hashlib.md5((SALUS+unique_uuid+body).encode()).digest())), body")
-                lines.append("      body=str(sorted(list(refs))); body=re.sub(r\"'[a-z0-9A-Z\\-]+'\", lambda m:'u'+m.group(0), body)")
-                lines.append("      s={'VM':'kVM','SUBNET':'kSubnet','VPC':'kVPC'}.get(entity_type); body=body+':'+s if entity_type and entity_type not in ('VM','EG') and s else body")
-                lines.append("      if project_uuid and project_uuid!=ZERO: body=body+':project:'+project_uuid")
-                lines.append("      return str(uuid_lib.uuid5(uuid_lib.UUID(str(unique_uuid)), body)), body")
+                lines.append("    --- hash function (copy-paste) ---")
+                lines.append("    ZERO='00000000-0000-0000-0000-000000000000'; SALUS='Salus'")
+                lines.append("    def generate_port_set_id(entity_type, refs, unique_uuid, project_uuid=None, is_flex=False):")
+                lines.append("        import uuid as uuid_lib, hashlib, re; ZERO='00000000-0000-0000-0000-000000000000'; SALUS='Salus'")
+                lines.append("        refs=list(refs or [])")
+                lines.append("        if not unique_uuid: return '', ''")
+                lines.append("        if is_flex:")
+                lines.append("            body='['+' '.join(sorted(refs))+']'; body=re.sub(r\"'[a-z0-9A-Z\\-]+'\", lambda m:'u'+m.group(0), body)")
+                lines.append("            s={'VM':'kVM','SUBNET':'kSubnet','VPC':'kVPC'}.get(entity_type); body=body+':'+s if entity_type and entity_type not in ('VM','EG') and s else body")
+                lines.append("            if project_uuid and project_uuid!=ZERO: body=body+':project:'+project_uuid")
+                lines.append("            return str(uuid_lib.UUID(bytes=hashlib.md5((SALUS+unique_uuid+body).encode()).digest())), body")
+                lines.append("        body=str(sorted(list(refs))); body=re.sub(r\"'[a-z0-9A-Z\\-]+'\", lambda m:'u'+m.group(0), body)")
+                lines.append("        s={'VM':'kVM','SUBNET':'kSubnet','VPC':'kVPC'}.get(entity_type); body=body+':'+s if entity_type and entity_type not in ('VM','EG') and s else body")
+                lines.append("        if project_uuid and project_uuid!=ZERO: body=body+':project:'+project_uuid")
+                lines.append("        return str(uuid_lib.uuid5(uuid_lib.UUID(str(unique_uuid)), body)), body")
             return "\n".join(lines)
         # table / summary for all
         lines.append(f"show port_set: {len(all_ps_rows)} port_set(s)" + (" [--fail filtered]" if want_fail else "") + ("  --prompt" if want_prompt else ""))
