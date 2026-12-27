@@ -146,6 +146,8 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
     from ..sar.anomaly_detector import detect_anomalies
     import pandas as pd
 
+    warnings = []
+    anomalies_all = []
     sources = list_sar_sources(dump_dir)
     # discover expected AHV hosts from dump (even if SA missing)
     expected_hosts: set = set()
@@ -166,7 +168,6 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
                     if fail_only:
                         anomalies_all.append({"host": h, "type": "Host Not Reachable", "severity": "critical", "iface": "-", "metric": "SAR", "peak": 0, "start": "", "end": "", "duration_min": 0, "desc": "No /var/log/sa/sa* found for this host in AHV-GW dump; host may be down or metrics collection failed"})
                     else:
-                        # still surface as row placeholder so user sees it
                         pass
         except Exception:
             missing_hosts = []
@@ -179,7 +180,6 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
             return {"names": ["host","nic","time_range","peak_time","%ifutil_peak","pps_peak","anomaly","anomaly_count","intervals","status","health","lldp"], "rows": rows, "sql": "-- no SAR sources but AHV hosts expected", "warnings": warnings, "mode":"both", "empty": "no SAR sources", "record": False, "inline_regs": False}
         return {"names": ["host","iface","info"], "rows": [], "sql": "-- no SAR sources", "warnings": ["no SAR sources: no dump AHV sa* and no /var/log/sa on this host; run `flow_pc_dump.py --output_dir /home/nutanix/pc_dump_mini` with metrics (AHV GW `metrics` class) and ensure PC /var/log/sa exists"], "mode":"both", "empty": "no SAR sources", "record": False, "inline_regs": False}
 
-    warnings = list(warnings)  # copy existing missing-host warnings
     # anomalies_all already seeded with missing-host critical entries if fail_only; else seed for visibility
     if missing_hosts and not fail_only:
         for h in missing_hosts:
