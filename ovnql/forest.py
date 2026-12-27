@@ -112,7 +112,8 @@ FOREST = {
         "schema": Leaf("system:schema", "columns of a table or view", ic="same"),
     },
     "verify": {
-        "": Leaf("security:verify", "verify ACLs (IPv4 & IPv6, src outbound + dst inbound, cookies) between two ports", "nb"),
+        "": Leaf("security:verify", "verify ACLs (IPv4 & IPv6, src outbound + dst inbound, cookies) between two ports — use `verify acl <src> <dst>`", "nb"),
+        "acl": Leaf("security:verify", "verify ACLs between two OVN ports/IPs (alias of `verify <src> <dst>`); checks src outbound + dst inbound for IPv4/IPv6 with proto/ports", "nb"),
         "fns": {
             "flow": Leaf("fns_flow:fns_flow", "verify FNS – discovered Cadmus vs ACL allow/drop; deduped on (src_ip,dst_ip,proto,dport,rule), duplicate-IP via LSP label, --fail for MISMATCH only; default last 1h, window -24h/-2m, --limit OOM cap", "nb"),
         },

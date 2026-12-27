@@ -375,21 +375,42 @@ def _verify_text(single_query, missing_notes):
 
 
 @handler(
-    arg("src_pos", nargs="?", metavar="FROM", help="source port name, hostname, UUID or IP"),
-    arg("dst_pos", nargs="?", metavar="TO", help="destination port name, hostname, UUID or IP"),
-    arg("--from", dest="src", metavar="PORT|IP", help="source port name, hostname, UUID or IP"),
-    arg("--to", dest="dst", metavar="PORT|IP", help="destination port name, hostname, UUID or IP"),
+    arg("src_pos", nargs="?", metavar="FROM", help="source port name, hostname, UUID, 8-char prefix or IP — where traffic starts; resolved via LSP/port name/hostname/IDF IP"),
+    arg("dst_pos", nargs="?", metavar="TO", help="destination port name, hostname, UUID, 8-char prefix or IP — where traffic ends"),
+    arg("--from", dest="src", metavar="PORT|IP", help="source port/IP (value-taking: --from is required when using flagged form; same as first positional <FROM>)"),
+    arg("--to", dest="dst", metavar="PORT|IP", help="destination port/IP (value-taking: --to is required when using flagged form; same as second positional <TO>)"),
     PROTO,
     PORTNO,
     SPORT,
-    arg("--both", action="store_true", help="check both directions (default)"),
-    arg("--one-way", action="store_true", help="check only the forward direction (from -> to)"),
+    arg("both", nargs="?", help="flag-only: check both directions (default) – no -- needed"),
+    arg("--both", dest="both_flag", action="store_true", help="flag-only alias for bare 'both'"),
+    arg("one-way", nargs="?", help="flag-only: check only forward direction – no -- needed"),
+    arg("--one-way", dest="one_way_flag", action="store_true", help="flag-only alias for bare 'one-way'"),
 )
 def verify(ctx, a):
+    # bare flag-only options must work without -- (e.g. `verify acl a b one-way`); normalize
+    _both_bare = getattr(a, "both", None)
+    if _both_bare and str(_both_bare).lower() == "both":
+        setattr(a, "both", True)
+    else:
+        if getattr(a, "both_flag", False):
+            setattr(a, "both", True)
+    _ow_bare = getattr(a, "one_way", None)
+    if _ow_bare and str(_ow_bare).lower() in ("one-way","one_way","oneway"):
+        setattr(a, "one_way", True)
+    else:
+        if getattr(a, "one_way_flag", False):
+            setattr(a, "one_way", True)
+    # also handle positional where src/dst were shifted by bare flag
     src_arg = a.src or a.src_pos
     dst_arg = a.dst or a.dst_pos
     if not src_arg or not dst_arg:
-        raise OvnqlError("specify two endpoints: verify PORT1|IP1 PORT2|IP2 [--proto tcp --dport 443]")
+        raise OvnqlError("specify two endpoints: verify acl <SRC> <DST>  or  verify <SRC> <DST>  [--proto tcp --dport 443]  [--from <SRC> --to <DST>]  [both | one-way]\n"
+                         "  SRC/DST: LSP name, VM hostname, IP, UUID or 8-char prefix (positional, no --)\n"
+                         "  --from/--to: value-taking, -- required (flagged form of SRC/DST)\n"
+                         "  --proto tcp|udp|sctp|icmp|icmp4|icmp6: value-taking, -- required\n"
+                         "  --dport/--port-number N|A-B, --sport/--from-port N|A-B: value-taking, -- required\n"
+                         "  both / one-way: flag-only, no -- needed (also --both/--one-way accepted)")
     n = load_net(ctx.engine, paths.WALK_TABLES)
     src_port, src_ips = _resolve_port(n, src_arg, allow_ip=True)
     dst_port, dst_ips = _resolve_port(n, dst_arg, allow_ip=True)

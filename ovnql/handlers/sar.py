@@ -829,6 +829,8 @@ def _resolve_dump(ctx, a):
 
 @handler(
     arg("window", nargs="?", help="time window like -1h (1m..30d); also --since -1h"),
+    arg("host_arg", nargs="?", help="host filter (same as --host; no -- needed for optional)"),
+    arg("iface_arg", nargs="?", help="interface filter (same as --iface/--interface; no -- needed for optional)"),
     arg("--since", dest="since", metavar="WINDOW", help="time window like -1h (alias for positional -1h)"),
     arg("--window", dest="window_arg", metavar="WINDOW", help="alias for --since"),
     arg("--from", dest="from_", metavar="WINDOW", help="alias for --since"),
@@ -837,9 +839,12 @@ def _resolve_dump(ctx, a):
     arg("--iface", "--interface", dest="iface_filter", metavar="IFACE", help="filter to one interface (eth0, br0, tap, etc.)"),
     arg("--speed", dest="speed", metavar="SPEED", help="link speed for util%% (1 Gbps, 10 Gbps, 25 Gbps, 40 Gbps, 100 Gbps; default 1 Gbps)"),
     arg("--threshold", dest="threshold", type=float, metavar="PCT", help="only show where %%ifutil or bandwidth util >= PCT (Garuda warn 80, crit 90; e.g. --threshold 80)"),
-    arg("--fail", dest="fail_only_arg", action="store_true", help="only show critical/warning (failed) links – adds LLDP neighbor column"),
-    arg("--anomalies-only", dest="anomalies_only", action="store_true", help="only show anomaly rows"),
-    arg("--detail", dest="detail", action="store_true", help="per-interval detail (time, %%ifutil, pps) instead of per-NIC summary; use with --host for 100s hosts"),
+    arg("fail", nargs="?", help="flag-only: only failed (critical/warning) links – no -- needed; adds LLDP column; same as --fail"),
+    arg("--fail", dest="fail_only_arg", action="store_true", help="flag-only alias for bare 'fail'"),
+    arg("anomalies-only", nargs="?", help="flag-only: only anomaly rows – no -- needed"),
+    arg("--anomalies-only", dest="anomalies_only_flag", action="store_true", help="flag-only alias for bare 'anomalies-only'"),
+    arg("detail", nargs="?", help="flag-only: per-interval detail (time, %%ifutil, pps) – no -- needed"),
+    arg("--detail", dest="detail_flag", action="store_true", help="flag-only alias for bare 'detail'"),
     arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="dump dir containing ahv_gateway/.../files/var/log/sa (default auto-discover /home/nutanix/pc_dump_mini)"),
     arg("--sar-dump", dest="sar_dump", metavar="DIR", help="alias for --ahv-dump"),
     arg("--dump", dest="dump", metavar="DIR", help="alias for --ahv-dump"),
@@ -854,6 +859,12 @@ def saturation(ctx, a):
 
     dump_dir = _resolve_dump(ctx, a)
 
+    # optional params work with or without -- (host/iface positional aliases)
+    if getattr(a, "host_arg", None) and not getattr(a, "host_filter", None):
+        a.host_filter = a.host_arg
+    if getattr(a, "iface_arg", None) and not getattr(a, "iface_filter", None):
+        a.iface_filter = a.iface_arg
+    # also allow window to be host-like when it looks like IP/hostname and no window candidate
     window_secs = None
     cand = getattr(a, "since", None) or getattr(a, "window_arg", None) or getattr(a, "from_", None) or getattr(a, "range", None) or getattr(a, "window", None)
     if cand:
@@ -861,8 +872,27 @@ def saturation(ctx, a):
         try:
             from ..idf.cadmus import parse_window
             window_secs = parse_window(cand)
-        except Exception as e:
-            return {"names": ["error"], "rows": [{"error": str(e)}], "sql": "-- window parse error", "warnings": [], "mode":"both", "empty": "bad window", "record": False, "inline_regs": False}
+        except Exception:
+            # if 'window' positional looks like host/ip (e.g. 10.35.140.65) treat as host, not window
+            import re as _re
+            _cand_raw = cand.strip()
+            if getattr(a, "window", None) == _cand_raw or getattr(a, "window", None) == ("-" + _cand_raw):
+                if _re.match(r"^\d+\.\d+\.\d+\.\d+$", _cand_raw) or _re.match(r"^[a-zA-Z0-9_.-]+$", _cand_raw) and "." in _cand_raw or _re.match(r"^eth\d+$|^br\d+|^tap|^vnet", _cand_raw, _re.I):
+                    if not getattr(a, "host_filter", None) and _re.match(r"^\d+\.\d+\.\d+\.\d+$", _cand_raw) or "." in _cand_raw:
+                        a.host_filter = _cand_raw
+                        # shift host_arg -> iface if present
+                        if getattr(a, "host_arg", None) and not getattr(a, "iface_filter", None):
+                            a.iface_filter = a.host_arg
+                    elif not getattr(a, "iface_filter", None):
+                        a.iface_filter = _cand_raw
+                        if getattr(a, "host_arg", None) and not getattr(a, "host_filter", None):
+                            a.host_filter = a.host_arg
+                    cand = None
+                    window_secs = None
+                else:
+                    return {"names": ["error"], "rows": [{"error": f"bad window '{_cand_raw}': use -1h, 30m, 2h, 1d etc."}], "sql": "-- window parse error", "warnings": [], "mode":"both", "empty": "bad window", "record": False, "inline_regs": False}
+            else:
+                return {"names": ["error"], "rows": [{"error": str(_cand_raw)}], "sql": "-- window parse error", "warnings": [], "mode":"both", "empty": "bad window", "record": False, "inline_regs": False}
 
     limit = getattr(ctx.opts, "limit", None) if ctx and hasattr(ctx, "opts") else None
     if limit is None:
@@ -876,6 +906,23 @@ def saturation(ctx, a):
     if limit > 5000:
         limit = 5000
 
+    # flag-only options work without -- (bare word); value-taking options require --
+    _fail_bare = getattr(a, "fail", None)
+    if _fail_bare and str(_fail_bare).lower() in ("fail","failed","fails","failure"):
+        a.fail_only_arg = True
+    _ao_bare = getattr(a, "anomalies_only", None)
+    if _ao_bare and str(_ao_bare).lower() in ("anomalies-only","anomalies","anomaly"):
+        setattr(a, "anomalies_only", True)
+    else:
+        # flagged alias
+        if getattr(a, "anomalies_only_flag", False):
+            setattr(a, "anomalies_only", True)
+    _det_bare = getattr(a, "detail", None)
+    if _det_bare and str(_det_bare).lower() in ("detail","details","per-interval"):
+        setattr(a, "detail", True)
+    else:
+        if getattr(a, "detail_flag", False):
+            setattr(a, "detail", True)
     # --fail can come as leaf --fail, bare 'fail' word, or global --fail
     fail_only = bool(getattr(a, "fail_only_arg", False) or getattr(a, "fail", False) or getattr(a, "fail_only", False))
     if not fail_only and ctx and hasattr(ctx, "opts"):
