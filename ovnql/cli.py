@@ -1051,6 +1051,74 @@ def _run_show_port_set(words, opts, engine):
     ctx = Context(engine, opts)
     return _ps_fn(ctx, args)
 
+def _is_show_sar(words):
+    if len(words) >= 3 and words[0] == "show" and words[1] in ("link", "links") and words[2] == "saturation":
+        return True
+    if len(words) >= 2 and words[0] == "show" and words[1] in ("saturation",):
+        return True
+    return False
+
+def _run_show_sar(words, opts, engine):
+    # pure SAR – no SQL, dump-only, OOM-safe
+    from . import forest as _forest
+    from .cli import leaf_parser, Context
+    import re as _re2
+    _wre = _re2.compile(r"^-(\d+[smhd])$", _re2.I)
+    # 1) merge `--since -1h` family before sugar-normalize (so -1h is not turned into --window)
+    try:
+        merged_w = []
+        i = 0
+        while i < len(words):
+            if words[i] in ("--since","--window","--from","--range") and i+1 < len(words) and _wre.match(words[i+1]):
+                merged_w.append(f"{words[i]}={words[i+1].lstrip('-')}")
+                i += 2
+                continue
+            merged_w.append(words[i])
+            i += 1
+        words = merged_w
+    except Exception:
+        pass
+    # 2) sugar: bare -1h -> --window 1h (positional window)
+    try:
+        from .pyengine import _normalize_window_tokens as _nwt
+        words = [words[0]] + _nwt(words[1:]) if len(words) > 1 else words
+    except Exception:
+        pass
+    path, leaf, rest = _forest.resolve(words)
+    fn = leaf.load()
+    try:
+        from .pyengine import _normalize_window_tokens as _nwt2
+        rest = _nwt2(rest)
+    except Exception:
+        pass
+    # 3) also merge in rest (--since -1h that was after leaf)
+    try:
+        fixed = []
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("--since","--window","--from","--range") and i+1 < len(rest) and _wre.match(rest[i+1]):
+                fixed.append(f"{rest[i]}={rest[i+1].lstrip('-')}")
+                i += 2
+                continue
+            fixed.append(rest[i])
+            i += 1
+        rest = fixed
+    except Exception:
+        pass
+    args = leaf_parser(path, leaf, fn).parse_args(rest)
+    ctx = Context(engine, opts)
+    out = fn(ctx, args)
+    if isinstance(out, dict) and "rows" in out:
+        return out
+    # fallback if handler returned Query
+    import json as _j
+    raw = out.params[0] if getattr(out, "params", None) else "[]"
+    rrows = _j.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+    if not isinstance(rrows, list):
+        rrows = [rrows] if isinstance(rrows, dict) else []
+    names = out.columns or (list(rrows[0].keys()) if rrows else [])
+    return {"names": names, "rows": rrows, "sql": getattr(out, "sql", ""), "warnings": getattr(engine, "warnings", []), "mode": getattr(engine, "mode", "both"), "inline_regs": False, "record": False, "empty": getattr(out, "empty", "no rows"), "text": getattr(out, "text", None)}
+
 def _resolve_pname_for_verify(pname, engine):
     if not pname:
         return pname
@@ -1338,6 +1406,8 @@ def run(words, opts, engine):
         return _run_show_port_set(words, opts, engine)
     if _is_show_host(words):
         return _run_show_host(words, opts, engine)
+    if _is_show_sar(words):
+        return _run_show_sar(words, opts, engine)
     path, leaf, rest = forest.resolve(words)
     # normalize sugar: -24h -> --window 24h, bare fail/discovered -> --fail/--discovered
     try:
@@ -1499,7 +1569,7 @@ def execute(words, opts, engine, out=print):
         out(r["sql_only"])
         return
     fmt = opts.format or "table"
-    if fmt == "table" and r["rows"] and r["text"]:
+    if fmt == "table" and r["rows"] and r.get("text"):
         text = r["text"](r["rows"], opts.full)
     else:
         text = r["empty"] if fmt == "table" and not r["rows"] and r["empty"] else render(fmt, r["names"], r["rows"], r["record"], opts.full)

@@ -165,10 +165,11 @@ ovnql [connection] <command> [--format json|table|csv|ndjson] [--json]
 | `--full` | Full UUIDs (not 8-char) | `show vpc --full` |
 | `--raw` | OVN raw match exprs | `show acl --raw` |
 | `--prompt` | Hash/copy-paste hints | `verify web1 db1 --prompt` |
-| `--ahv-dump DIR` | AHV GW dump dir for tap/ofport in `trace`/`show host-ovs` (also `$OVNQL_AHV_DUMP`) | `ovnql --ahv-dump /home/nutanix/pc_dump_mini trace web1 db1` |
+| `--ahv-dump DIR` | AHV GW dump dir for tap/ofport in `trace`/`show host-ovs` and SAR `show link saturation` (also `$OVNQL_AHV_DUMP`/`$OVNQL_SAR_DUMP`) | `ovnql --ahv-dump /home/nutanix/pc_dump_mini trace web1 db1` |
 | `--pager` | Page long output (`$PAGER`/`less`/`more`) | `show port_set --pager` or `show port_set \| more` |
 | `--no-pager` | Disable auto-pager | `show port_set --no-pager` |
 | `--show-sql` | Print SQL, don't run | `show vpc --show-sql` |
+| `-1h` / `--since -1h` | Time window for `verify fns flow` + `show link saturation` (1m..30d sugar, also `--window`/`--from`/`--range`) | `show link saturation -1h` or `show link saturation --since -1h` |
 
 Pipes also work in shell: `| grep/-i/-v/-E/-w/-n/-c/-A/-B/-C | head | tail | wc | sort | include | exclude | more | less | pager` (and `ovnql show port_set --pager` / `--no-pager`, respects `$PAGER`).
 
@@ -305,6 +306,23 @@ ovnql --demo show chassis                # hypervisors, tunnels, lag
 ovnql --ahv-dump /home/nutanix/pc_dump_mini show host-ovs  # per-host OVS: OVN port → tap/ofport (dump-only; needs AHV GW dump)
 ovnql --ahv-dump /home/nutanix/pc_dump_mini show host-ovs --host Caesars11-4 --host 10.35.140.65  # filter by chassis/IP
 ```
+
+### Link Saturation (SAR, AHV+PC, dump-only, OOM-safe)
+
+```bash
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation -1h --limit 20
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --host 10.35.140.65 --iface eth3 --detail --limit 50
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --threshold 80 --anomalies-only --limit 20
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --since -1h --format json | jq .
+```
+
+Source: AHV `ahv_gateway/<host>/files/var/log/sa/sa*` (binary 10s, 56–163M) via `sar -n DEV/EDEV` + PC `/var/log/sa/sa*` + text `sar*` (dump or live auto-discovered; `DEFAULT_DUMP_CANDIDATES` includes `/home/nutanix/pc_dump_mini`). Needs `sysstat` `sar` to decode + `pip install ovnql[sar]` (`pandas`/`numpy`) for table; without deps shows raw slice.
+
+Columns (summary, 1 row/NIC): `host`, `nic`/`iface`, `time_range` + `peak_time`, `%ifutil_peak`/`%ifutil_avg` (kernel `%ifutil` else Garuda `util_comb%`), `pps_peak`/`rxpps`/`txpps`, `rxkB/txkB`, `anomaly` inline (`warning: Interface Saturation 87% (3×)`) + footer `anomalies: N (Garuda warn=80 crit=90)`. Detail (`--detail`): per-interval `timestamp`/`time`, `%ifutil`, `pps`, `rxkB/s`/`txkB/s`/`rxpck/s`/`txpck/s`/`rxcmp/s`/`txcmp/s`/`rxmcst/s` + computed `util_rx/tx/comb%` + EDEV `rxerr/txerr/rxdrop/txdrop/coll/txcarr/rxfram/rxfifo/txfifo` when present + `host_file`. `--anomalies-only` lists detector rows: `host/type/severity/iface/metric/peak/start/end/duration_min/desc`.
+
+Flags: positional `-1h` sugar + `--since/--window/--from/--range WINDOW` (`1m..30d`, `parse_window` shared with `verify fns flow`), `--host HOST[,HOST]` substring/IP (scales to 100s hosts), `--iface IFACE`, `--speed {1,10,25,40,100} Gbps` (default 1 Gbps for `util%`), `--threshold PCT` (`%ifutil or bandwidth util >= PCT`), `--anomalies-only`, `--detail`, `--limit` (default 1000 hard 5000, summary caps `showing N/M — use --host` hint), `--ahv-dump/--sar-dump/--dump` + env `OVNQL_AHV_DUMP`/`OVNQL_SAR_DUMP`. Table rendered via `render("table")`; JSON/CSV/NDJSON keep full rows + `anomalies` list.
+
+OOM-safe: per-host streaming (never concat all hosts), pick 1 file/host (2 if window>6h), per-chunk `tail 3000` / detail `tail 2000/nic hard 5000`, text `header + tail 30k` + `filter_text_by_window` caps, RSS guard 900 MB, `--host` narrows before parse. Threshold uses `max(%ifutil, util_comb, util_rx, util_tx)` so `Bandwidth Saturation` 80% counts even if `%ifutil` low.
 
 ### OVN-IC & System
 
@@ -505,6 +523,15 @@ ovnql verify fns flow --discovered --window 24h --sort dup_count:desc
 ```bash
 ovnql --nb-dump siteA-nb.dump.gz --sb-dump siteA-sb.dump.gz verify fns flow --window 7d --fail
 ovnql --nb-dump siteB-nb.dump.gz verify fns flow --window 7d  # UNKNOWN means IP not in this site (expected)
+```
+
+### "Link saturation from SAR"
+
+```bash
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation -1h --limit 20
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --host 10.35.140.65 --iface eth3 --detail --limit 50
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --threshold 80 --anomalies-only
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --host 10.35.140.65,10.35.140.66 --since -6h --format json | jq .
 ```
 
 ### "OVN-IC"

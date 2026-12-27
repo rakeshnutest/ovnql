@@ -62,6 +62,7 @@ Set `PYTHON=/path/to/python3.12` to choose the interpreter.
 python3 -m venv .venv && source .venv/bin/activate
 pip install .               # pure-Python (zero external deps)
 pip install -e ".[dev]"     # for development
+pip install -e ".[sar]"     # + pandas/numpy for `show link saturation` (SAR ifutil)
 ```
 
 ## Connecting
@@ -320,6 +321,20 @@ ovnql --demo sql "SELECT switch, count(*) AS ports FROM ovn_views.ports GROUP BY
 ```
 
 `ovnql handlers` prints the full command tree.
+
+### Link saturation from SAR (AHV + PC, dump-only, OOM-safe)
+
+```bash
+# AHV GW dump already collected via panacea_cli flow_pc_dump.py (metrics class) → /home/nutanix/pc_dump_mini
+# + live PC /var/log/sa/sa* (auto-discovered). Needs sysstat `sar` to decode binary sa* and `pip install .[sar]` for table.
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation -1h
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --host 10.35.140.65 --limit 20
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --host 10.35.140.65 --iface eth3 --detail --limit 50
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --threshold 80 --anomalies-only --limit 20
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation --since -1h --format json | jq .
+```
+
+Columns: `host`, `nic`/`iface`, `time_range` + `peak_time`, `%ifutil_peak`/`%ifutil_avg` (or bandwidth `util_comb%` when `%ifutil` missing), `pps_peak`/`rxpps`/`txpps`, `rxkB/txkB`, `anomaly` inline (Garuda warn 80 crit 90) + `anomalies: N` footer. Detail (`--detail`) adds per-interval `rxkB/s/txkB/s/rxcmp/txcmp/rxmcst + EDEV rxerr/txerr/rxdrop/txdrop`. Flags: `--host IP[,IP]`, `--iface eth0`, `--speed {1,10,25,40,100} Gbps`, `--threshold PCT`, `--anomalies-only`, `--detail`, `-1h`/`--since -1h`/`--window -1h`/`--from`/`--range`, `--limit`/`--pager`/`--no-pager`. OOM-safe: per-host streaming, 1 file/host (2 if window>6h), caps 2000/nic detail hard 5000, text tail 30k, RSS guard 900 MB. See `docs/cli-reference.md` for full reference.
 
 ## Matching what you see in OVS
 

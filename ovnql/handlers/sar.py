@@ -1,0 +1,774 @@
+"""show link saturation – SAR ifutil + link-health from AHV+PC.
+
+Sources:
+ - AHV: <dump>/ahv_gateway/<host_ip>/files/var/log/sa/sa* via `sar -f`
+ - PC:  /var/log/sa/sa* live (and dump if present) + /var/log/sa/sar* text
+
+OOM-safe:
+ - cap text lines before pandas (tail 30k)
+ - per-NIC summary: 1 row per host/NIC (scales to 100s hosts)
+ - detail per-interval only with --detail (tail 2000/nic, hard 5000)
+ - RSS soft guard from idf.cadmus
+ - stream per host, never concat all hosts into one huge DF without filter
+
+Zero-dep friendly: if pandas/numpy missing, fall back to raw sar slice.
+"""
+from __future__ import annotations
+
+import pathlib
+import time
+from typing import List, Dict
+
+from . import Query, arg, handler, rows_query
+
+def _has_deps() -> bool:
+    try:
+        import pandas  # noqa
+        import numpy  # noqa
+        return True
+    except Exception:
+        return False
+
+def _parse_window_arg(a) -> int | None:
+    cand = None
+    for attr in ("window","since","window_arg"):
+        v = getattr(a, attr, None)
+        if v:
+            cand = v
+            break
+    if not cand and getattr(a, "window_pos", None):
+        cand = getattr(a, "window_pos")
+    if not cand:
+        return None
+    from ..idf.cadmus import parse_window
+    return parse_window(cand)
+
+def _resolve_window_secs(a) -> int | None:
+    for attr in ("since","window","window_arg","from_","range"):
+        v = getattr(a, attr, None)
+        if v:
+            try:
+                from ..idf.cadmus import parse_window
+                return parse_window(v)
+            except Exception:
+                pass
+    return _parse_window_arg(a)
+
+def _host_matches(host_key: str, filt: str | None) -> bool:
+    if not filt:
+        return True
+    # comma-separated list, each entry substring or exact IP match
+    parts = [p.strip() for p in filt.split(",") if p.strip()]
+    hk = host_key.lower()
+    for p in parts:
+        pl = p.lower()
+        if pl in hk:
+            return True
+        # also match bare IP exact
+        if pl == hk:
+            return True
+    return False
+
+def _fmt_time_range(start_ts, end_ts) -> str:
+    try:
+        # start_ts/end_ts are pandas timestamps
+        s = start_ts.strftime("%Y-%m-%d %H:%M") if hasattr(start_ts, "strftime") else str(start_ts)
+        e = end_ts.strftime("%H:%M") if hasattr(end_ts, "strftime") else str(end_ts)
+        # if same day, shorten
+        if hasattr(start_ts, "date") and hasattr(end_ts, "date") and start_ts.date() == end_ts.date():
+            s2 = start_ts.strftime("%H:%M")
+            return f"{start_ts.strftime('%Y-%m-%d')} {s2}→{e}"
+        return f"{s} → {e}"
+    except Exception:
+        return f"{start_ts} → {end_ts}"
+
+def _status_from_util(peak: float | None, th_warn=80.0, th_crit=90.0) -> str:
+    if peak is None:
+        return "unknown"
+    try:
+        v = float(peak)
+    except Exception:
+        return "unknown"
+    if v >= th_crit:
+        return "CRITICAL"
+    if v >= th_warn:
+        return "WARNING"
+    return "OK"
+
+def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limit, speed_label, threshold, per_host_detail=False):
+    """Summary: 1 row per host/NIC with time range, %util peak/avg, pps peak – scales to 100s hosts."""
+    from ..sar.dump import list_sar_sources, sar_text_from_sa_path, sar_text_from_sar_file, filter_text_by_window
+    from ..sar.parser import parse_sar_text
+    from ..sar.network_analyzer import compute_utilization, health_score, link_capacity_kbps
+    from ..sar.sar_config import DEFAULT_THRESHOLDS
+    from ..sar.anomaly_detector import detect_anomalies
+    import pandas as pd
+
+    sources = list_sar_sources(dump_dir)
+    if not sources:
+        return {"names": ["host","iface","info"], "rows": [], "sql": "-- no SAR sources", "warnings": ["no SAR sources: no dump AHV sa* and no /var/log/sa on this host; run `flow_pc_dump.py --output_dir /home/nutanix/pc_dump_mini` with metrics (AHV GW `metrics` class) and ensure PC /var/log/sa exists"], "mode":"both", "empty": "no SAR sources", "record": False, "inline_regs": False}
+
+    warnings = []
+    anomalies_all = []
+    now = time.time()
+    cutoff_ts = (now - window_secs) if window_secs else None
+    cap = link_capacity_kbps(speed_label or "1 Gbps")
+    th = DEFAULT_THRESHOLDS
+    warn_thr = th.ifutil_warning
+    crit_thr = th.ifutil_critical
+
+    # per host/nic aggregated DF chunks: {(host_key, nic): [DFs]}
+    nic_chunks: Dict[tuple, List[pd.DataFrame]] = {}
+    # also keep parsed per host for anomalies + host_file reference
+    parsed_per_host = {}
+    # host_file mapping for summary rows
+    host_files_used: Dict[str, str] = {}
+
+    # OOM-safe file picking: 1 file/host by default (latest), 2 only when window >6h or explicit range
+    pick_n = 2 if (window_secs and window_secs > 6*3600) else 1
+    for host_key, sa_files in sorted(sources.items()):
+        if not _host_matches(host_key, host_filter):
+            continue
+        # dedup pc vs pc_text: prefer binary sa* over pre-rendered sar text when both exist
+        # filter out pc_text if we already have pc binary for same day
+        picked = sa_files[-pick_n:] if len(sa_files) > pick_n else sa_files
+        for sa_path in picked:
+            text = None
+            if sa_path.name.startswith("sar"):
+                text = sar_text_from_sar_file(sa_path)
+            else:
+                text = sar_text_from_sa_path(sa_path)
+                if text is None:
+                    warnings.append(f"{host_key}:{sa_path.name} sar decode skipped (sysstat missing)")
+                    continue
+            if not text:
+                continue
+            text = filter_text_by_window(text, window_secs)
+            try:
+                parsed = parse_sar_text(text, source_name=f"{host_key}:{sa_path.name}")
+            except Exception as e:
+                warnings.append(f"{host_key}:{sa_path.name} parse error: {e}")
+                continue
+            if not parsed.has_section("network"):
+                continue
+            nics = parsed.nic_list(include_lo=False)
+            if iface_filter:
+                nics = [n for n in nics if iface_filter.lower() in n.lower()]
+                if not nics:
+                    continue
+            parsed_per_host[host_key] = parsed  # last wins for anomaly detection – we will also run per file
+            host_files_used[host_key] = sa_path.name
+            for nic in nics:
+                df = parsed.network_for_nic(nic)
+                if df.empty:
+                    continue
+                if cutoff_ts is not None and "timestamp" in df.columns:
+                    try:
+                        sample_ts = df["timestamp"].iloc[0] if len(df) else None
+                        if sample_ts is not None and hasattr(sample_ts, "year") and sample_ts.year < 2000:
+                            pass
+                        else:
+                            cutoff_pd = pd.to_datetime(cutoff_ts, unit="s")
+                            df = df[df["timestamp"] >= cutoff_pd]
+                            if df.empty:
+                                continue
+                    except Exception:
+                        pass
+                # cap per chunk before concat
+                if len(df) > 3000:
+                    df = df.tail(3000)
+                key = (host_key, nic)
+                nic_chunks.setdefault(key, []).append(df)
+            # anomalies per file (to keep windows correct)
+            try:
+                anomalies = detect_anomalies(parsed, speed_label=speed_label or "1 Gbps", nics=nics if iface_filter else None)
+                for an in anomalies:
+                    if cutoff_ts and hasattr(an.start_time, "timestamp"):
+                        try:
+                            if an.start_time.timestamp() < cutoff_ts:
+                                continue
+                        except Exception:
+                            pass
+                    # threshold on pct-based anomalies (Interface Saturation + Bandwidth Saturation)
+                    if threshold is not None and an.metric in ("%ifutil", "rxkB/s (Rx)", "txkB/s (Tx)", "rxkB/s", "txkB/s") and an.anomaly_type in ("Interface Saturation", "Bandwidth Saturation") and an.peak_value < float(threshold):
+                        continue
+                    anomalies_all.append({
+                        "host": host_key,
+                        "type": an.anomaly_type,
+                        "severity": an.severity,
+                        "iface": an.nic,
+                        "metric": an.metric,
+                        "peak": round(float(an.peak_value), 2),
+                        "start": str(an.start_time),
+                        "end": str(an.end_time),
+                        "duration_min": round(float(an.duration_minutes), 1),
+                        "desc": an.description,
+                    })
+            except Exception as e:
+                warnings.append(f"{host_key} anomalies error: {e}")
+
+    # aggregate anomalies per (host,nic) for inline table – Garuda-style
+    from collections import defaultdict
+    anom_by_key: Dict[tuple, List[Dict]] = defaultdict(list)
+    for a in anomalies_all:
+        anom_by_key[(a["host"], a["iface"])].append(a)
+
+    def _anomaly_inline(host_key, nic):
+        lst = anom_by_key.get((host_key, nic), [])
+        if not lst:
+            return "", 0, ""
+        # worst severity first
+        order = {"critical": 0, "warning": 1, "info": 2}
+        lst_sorted = sorted(lst, key=lambda x: (order.get(x.get("severity",""), 9), -float(x.get("peak",0) or 0)))
+        worst = lst_sorted[0]
+        # e.g. "warning: Interface Saturation 87.2% (2 events)"
+        label = f"{worst['severity']}: {worst['type']} {worst['peak']}{worst['metric']} ({len(lst)}×)"
+        return label, len(lst), worst["severity"]
+
+    if not nic_chunks:
+        text_fn = None
+        if anomalies_all:
+            def _text_empty(rows, full=False):
+                lines = [f"anomalies: {len(anomalies_all)} (Garuda warn={warn_thr} crit={crit_thr})"]
+                for an in anomalies_all[:5]:
+                    lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} {an['peak']} {an['metric']} {an['start']}→{an['end']}")
+                return "\n".join(lines)
+            text_fn = _text_empty
+        return {"names": ["host","iface","info"], "rows": [], "sql": "-- no matching SAR intervals", "warnings": warnings, "mode":"both", "empty": "no intervals (narrow window or filter)", "record": False, "inline_regs": False, "text": text_fn, "anomalies": anomalies_all}
+
+    all_rows: List[Dict] = []
+    for (host_key, nic), chunks in sorted(nic_chunks.items()):
+        try:
+            df = pd.concat(chunks, ignore_index=True) if len(chunks) > 1 else chunks[0]
+        except Exception:
+            df = chunks[0]
+        # dedup by timestamp if overlap
+        try:
+            if "timestamp" in df.columns:
+                df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"])
+        except Exception:
+            pass
+        if df.empty:
+            continue
+        # compute utilization via Garuda
+        try:
+            udf = compute_utilization(df, cap)
+        except Exception:
+            udf = df
+        # peaks
+        # %ifutil from sar (kernel's util), plus computed util for fallback/threshold
+        ifutil_col = "%ifutil" if "%ifutil" in udf.columns else None
+        util_comb_col = "util_combined_pct" if "util_combined_pct" in udf.columns else None
+        util_rx_col = "util_rx_pct" if "util_rx_pct" in udf.columns else None
+        util_tx_col = "util_tx_pct" if "util_tx_pct" in udf.columns else None
+        peak_ifutil = None
+        avg_ifutil = None
+        util_src = None
+        if ifutil_col and not udf[ifutil_col].dropna().empty:
+            peak_ifutil = float(udf[ifutil_col].max())
+            avg_ifutil = float(udf[ifutil_col].mean())
+            util_src = ifutil_col
+        elif util_comb_col and not udf[util_comb_col].dropna().empty:
+            peak_ifutil = float(udf[util_comb_col].max())
+            avg_ifutil = float(udf[util_comb_col].mean())
+            util_src = util_comb_col
+        else:
+            peak_ifutil = None
+            avg_ifutil = None
+            util_src = None
+        # threshold filter: use max of %ifutil and computed util (so bandwidth saturation >80 counts even if %ifutil low)
+        peak_for_threshold = peak_ifutil
+        try:
+            candidates = [peak_ifutil]
+            if util_comb_col and not udf[util_comb_col].dropna().empty:
+                candidates.append(float(udf[util_comb_col].max()))
+            if util_rx_col and not udf[util_rx_col].dropna().empty:
+                candidates.append(float(udf[util_rx_col].max()))
+            if util_tx_col and not udf[util_tx_col].dropna().empty:
+                candidates.append(float(udf[util_tx_col].max()))
+            peak_for_threshold = max([c for c in candidates if c is not None], default=peak_ifutil)
+        except Exception:
+            peak_for_threshold = peak_ifutil
+        if threshold is not None and peak_for_threshold is not None and peak_for_threshold < float(threshold):
+            continue
+        # pps peaks
+        rx_pps_peak = float(udf["rxpck/s"].max()) if "rxpck/s" in udf.columns and not udf["rxpck/s"].dropna().empty else None
+        tx_pps_peak = float(udf["txpck/s"].max()) if "txpck/s" in udf.columns and not udf["txpck/s"].dropna().empty else None
+        pps_peak = None
+        if "rxpck/s" in udf.columns and "txpck/s" in udf.columns:
+            try:
+                pps_peak = float((udf["rxpck/s"] + udf["txpck/s"]).max())
+            except Exception:
+                pps_peak = max(rx_pps_peak or 0, tx_pps_peak or 0)
+        elif rx_pps_peak is not None or tx_pps_peak is not None:
+            pps_peak = max(rx_pps_peak or 0, tx_pps_peak or 0)
+        # throughput peaks
+        rxkb_peak = float(udf["rxkB/s"].max()) if "rxkB/s" in udf.columns and not udf["rxkB/s"].dropna().empty else None
+        txkb_peak = float(udf["txkB/s"].max()) if "txkB/s" in udf.columns and not udf["txkB/s"].dropna().empty else None
+        # time range
+        time_range = ""
+        start_s = ""
+        end_s = ""
+        intervals = len(udf)
+        try:
+            if "timestamp" in udf.columns and not udf["timestamp"].dropna().empty:
+                st = udf["timestamp"].min()
+                en = udf["timestamp"].max()
+                time_range = _fmt_time_range(st, en)
+                start_s = st.strftime("%Y-%m-%d %H:%M:%S") if hasattr(st, "strftime") else str(st)
+                end_s = en.strftime("%Y-%m-%d %H:%M:%S") if hasattr(en, "strftime") else str(en)
+        except Exception:
+            pass
+        # health score
+        health = None
+        try:
+            parsed = parsed_per_host.get(host_key)
+            if parsed is not None:
+                health = round(float(health_score(parsed, nic, cap)), 1)
+        except Exception:
+            health = None
+        status = _status_from_util(peak_ifutil, warn_thr, crit_thr)
+        # inline anomaly – Garuda 8 detectors (ifutil 80/90, bandwidth 80%, pps, drops, etc)
+        anomaly, anomaly_count, worst_sev = _anomaly_inline(host_key, nic)
+        # peak time (when %ifutil peaked) for quick triage
+        peak_time = ""
+        try:
+            if ifutil_col and not udf[ifutil_col].dropna().empty and peak_ifutil is not None:
+                peak_row = udf.loc[udf[ifutil_col].idxmax()]
+                pt = peak_row.get("timestamp")
+                peak_time = pt.strftime("%H:%M:%S") if hasattr(pt, "strftime") else str(pt)
+            elif pps_peak is not None:
+                # fallback: peak pps time
+                c2 = "rxpck/s"
+                if c2 in udf.columns:
+                    peak_row = udf.loc[udf[c2].idxmax()]
+                    pt = peak_row.get("timestamp")
+                    peak_time = pt.strftime("%H:%M:%S") if hasattr(pt, "strftime") else str(pt)
+        except Exception:
+            peak_time = ""
+        row = {
+            "host": host_key,
+            "nic": nic,
+            "iface": nic,
+            "time_range": time_range,
+            "peak_time": peak_time,
+            "start": start_s,
+            "end": end_s,
+            "intervals": intervals,
+            "%ifutil_peak": round(peak_ifutil, 2) if peak_ifutil is not None else None,
+            "%ifutil_avg": round(avg_ifutil, 2) if avg_ifutil is not None else None,
+            "%ifutil": round(peak_ifutil, 2) if peak_ifutil is not None else None,
+            "pps_peak": round(pps_peak, 1) if pps_peak is not None else None,
+            "rxpps_peak": round(rx_pps_peak, 1) if rx_pps_peak is not None else None,
+            "txpps_peak": round(tx_pps_peak, 1) if tx_pps_peak is not None else None,
+            "rxkB_peak": round(rxkb_peak, 1) if rxkb_peak is not None else None,
+            "txkB_peak": round(txkb_peak, 1) if txkb_peak is not None else None,
+            "status": status,
+            "health": health,
+            "anomaly": anomaly,
+            "anomaly_count": anomaly_count,
+            "anomaly_sev": worst_sev,
+            "host_file": host_files_used.get(host_key, ""),
+        }
+        # also keep legacy util columns for json
+        if util_src:
+            row["util_src"] = util_src
+        all_rows.append(row)
+
+    # sort by %util peak desc, then pps desc – most saturated first
+    try:
+        all_rows.sort(key=lambda r: (r.get("%ifutil_peak") is None, -(r.get("%ifutil_peak") or 0), -(r.get("pps_peak") or 0)))
+    except Exception:
+        pass
+
+    lim = limit or 1000
+    hard = 5000
+    if len(all_rows) > hard:
+        all_rows = all_rows[:hard]
+        warnings.append(f"hard cap {hard}")
+    elif len(all_rows) > lim:
+        warnings.append(f"showing {lim}/{len(all_rows)} rows – use --limit to see more (summary is 1 row/NIC, use --host 10.35.140.65 to narrow)")
+        all_rows = all_rows[:lim]
+
+    base_cols = ["host","nic","time_range","peak_time","%ifutil_peak","%ifutil_avg","pps_peak","rxpps_peak","txpps_peak","rxkB_peak","txkB_peak","anomaly","anomaly_count","intervals","status","health","start","end"]
+    # compact table: NIC, host, time_range/peak_time, %util, peak packet/sec + anomaly (Garuda)
+    cols = base_cols
+
+    # For table mode, render table + anomalies footer; for json, rows already have anomaly inline + anomalies list
+    def _make_text_fn(cols_, anomalies_, warnings_, warn_thr_, crit_thr_):
+        def _text(rows, full=False):
+            # render table via shared render helper
+            try:
+                from ..render import render
+                table = render("table", cols_, rows, False, full)
+            except Exception:
+                table = ""
+            lines = [table] if table else []
+            if anomalies_:
+                lines.append(f"anomalies: {len(anomalies_)} (Garuda warn={warn_thr_} crit={crit_thr_}; --anomalies-only or --format json for full)")
+                for an in anomalies_[:5]:
+                    lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} {an['peak']} {an['metric']} {an['start']}→{an['end']}")
+                if len(anomalies_) > 5:
+                    lines.append(f"  ... {len(anomalies_)-5} more (see json --format json)")
+            if warnings_:
+                for w in warnings_[:5]:
+                    lines.append(f"note: {w}")
+            return "\n".join(l for l in lines if l)
+        return _text
+
+    text_fn = _make_text_fn(cols, anomalies_all, warnings, warn_thr, crit_thr) if (anomalies_all or warnings) else None
+
+    empty_msg = "no intervals (narrow window or filter)" if not all_rows else "no SAR intervals"
+    return {"names": cols, "rows": all_rows, "sql": f"-- link saturation summary (SAR %ifutil warn={warn_thr} crit={crit_thr}, pps peak, time_range; --detail for per-interval)", "warnings": warnings, "mode":"both", "anomalies": anomalies_all, "text": text_fn, "empty": empty_msg, "record": False, "inline_regs": False}
+
+def _build_rows_pandas(dump_dir, window_secs, host_filter, iface_filter, limit, speed_label, threshold):
+    """Per-interval detail – keep for --detail flag."""
+    from ..sar.dump import list_sar_sources, sar_text_from_sa_path, sar_text_from_sar_file, filter_text_by_window
+    from ..sar.parser import parse_sar_text
+    from ..sar.network_analyzer import compute_utilization, health_score
+    from ..sar.sar_config import LINK_SPEEDS, DEFAULT_THRESHOLDS
+    from ..sar.anomaly_detector import detect_anomalies
+    import pandas as pd
+
+    sources = list_sar_sources(dump_dir)
+    if not sources:
+        return {"names": ["host","iface","info"], "rows": [], "sql": "-- no SAR sources", "warnings": ["no SAR sources: no dump AHV sa* and no /var/log/sa on this host; run `flow_pc_dump.py --output_dir /home/nutanix/pc_dump_mini` with metrics (AHV GW `metrics` class) and ensure PC /var/log/sa exists"], "mode":"both", "empty": "no SAR sources", "record": False, "inline_regs": False}
+
+    warnings = []
+    all_rows: List[Dict] = []
+    anomalies_all = []
+
+    now = time.time()
+    cutoff_ts = None
+    if window_secs:
+        cutoff_ts = now - window_secs
+
+    pick_n2 = 2 if (window_secs and window_secs > 6*3600) else 1
+    for host_key, sa_files in sorted(sources.items()):
+        if not _host_matches(host_key, host_filter):
+            continue
+        picked = sa_files[-pick_n2:] if len(sa_files) > pick_n2 else sa_files
+        for sa_path in picked:
+            text = None
+            if sa_path.name.startswith("sar"):
+                text = sar_text_from_sar_file(sa_path)
+            else:
+                text = sar_text_from_sa_path(sa_path)
+                if text is None:
+                    warnings.append(f"{host_key}:{sa_path.name} sar decode skipped")
+                    continue
+            if not text:
+                continue
+            text = filter_text_by_window(text, window_secs)
+            try:
+                parsed = parse_sar_text(text, source_name=f"{host_key}:{sa_path.name}")
+            except Exception as e:
+                warnings.append(f"{host_key}:{sa_path.name} parse error: {e}")
+                continue
+            if not parsed.has_section("network"):
+                continue
+            nics = parsed.nic_list(include_lo=False)
+            if iface_filter:
+                nics = [n for n in nics if iface_filter.lower() in n.lower()]
+                if not nics:
+                    continue
+            from ..sar.network_analyzer import link_capacity_kbps
+            cap = link_capacity_kbps(speed_label or "1 Gbps")
+
+            for nic in nics:
+                df = parsed.network_for_nic(nic)
+                if df.empty:
+                    continue
+                if cutoff_ts is not None and "timestamp" in df.columns:
+                    try:
+                        sample_ts = df["timestamp"].iloc[0] if len(df) else None
+                        if sample_ts is not None and hasattr(sample_ts, "year") and sample_ts.year < 2000:
+                            pass
+                        else:
+                            cutoff_pd = pd.to_datetime(cutoff_ts, unit="s")
+                            df = df[df["timestamp"] >= cutoff_pd]
+                            if df.empty:
+                                continue
+                    except Exception:
+                        pass
+                if len(df) > 2000:
+                    df = df.tail(2000)
+                edf_map = {}
+                try:
+                    edf = parsed.network_errors_for_nic(nic)
+                    if edf is not None and not edf.empty and "timestamp" in edf.columns:
+                        for _, erow in edf.iterrows():
+                            try:
+                                edf_map[str(erow.get("timestamp"))] = erow
+                            except Exception:
+                                pass
+                except Exception:
+                    edf = None
+                try:
+                    udf = compute_utilization(df, cap)
+                except Exception:
+                    udf = df
+                for _, row in udf.iterrows():
+                    ts = row.get("timestamp")
+                    try:
+                        ts_s = ts.strftime("%H:%M:%S") if hasattr(ts, "strftime") else str(ts)
+                        ts_full = ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, "strftime") else str(ts)
+                    except Exception:
+                        ts_s = str(ts)
+                        ts_full = str(ts)
+                    rxkb = row.get("rxkB/s")
+                    txkb = row.get("txkB/s")
+                    rxpck = row.get("rxpck/s")
+                    txpck = row.get("txpck/s")
+                    rxcmp = row.get("rxcmp/s")
+                    txcmp = row.get("txcmp/s")
+                    rxmcst = row.get("rxmcst/s")
+                    ifutil = row.get("%ifutil")
+                    util_rx = row.get("util_rx_pct")
+                    util_tx = row.get("util_tx_pct")
+                    util_comb = row.get("util_combined_pct")
+                    if threshold is not None:
+                        cands = []
+                        for v in (ifutil, util_comb, util_rx, util_tx):
+                            if v is not None and not pd.isna(v):
+                                try:
+                                    cands.append(float(v))
+                                except Exception:
+                                    pass
+                        check_val = max(cands) if cands else None
+                        if check_val is None or float(check_val) < float(threshold):
+                            continue
+                    edev_vals = {}
+                    try:
+                        erow = edf_map.get(str(ts)) if edf_map else None
+                        if erow is not None:
+                            for ecol in ["rxerr/s","txerr/s","coll/s","rxdrop/s","txdrop/s","txcarr/s","rxfram/s","rxfifo/s","txfifo/s"]:
+                                if ecol in erow and erow.get(ecol) is not None and not pd.isna(erow.get(ecol)):
+                                    try:
+                                        edev_vals[ecol] = round(float(erow.get(ecol)), 2)
+                                    except Exception:
+                                        edev_vals[ecol] = erow.get(ecol)
+                    except Exception:
+                        pass
+                    pps = None
+                    try:
+                        if rxpck is not None and txpck is not None and not pd.isna(rxpck) and not pd.isna(txpck):
+                            pps = float(rxpck) + float(txpck)
+                    except Exception:
+                        pass
+                    base_row = {
+                        "host": host_key,
+                        "host_file": sa_path.name,
+                        "nic": nic,
+                        "iface": nic,
+                        "timestamp": ts_full,
+                        "time": ts_s,
+                        "%ifutil": round(float(ifutil), 2) if ifutil is not None and not pd.isna(ifutil) else None,
+                        "rxkB/s": round(float(rxkb), 1) if rxkb is not None and not pd.isna(rxkb) else None,
+                        "txkB/s": round(float(txkb), 1) if txkb is not None and not pd.isna(txkb) else None,
+                        "rxpck/s": round(float(rxpck), 1) if rxpck is not None and not pd.isna(rxpck) else None,
+                        "txpck/s": round(float(txpck), 1) if txpck is not None and not pd.isna(txpck) else None,
+                        "pps": round(pps, 1) if pps is not None else None,
+                        "rxcmp/s": round(float(rxcmp), 2) if rxcmp is not None and not pd.isna(rxcmp) else None,
+                        "txcmp/s": round(float(txcmp), 2) if txcmp is not None and not pd.isna(txcmp) else None,
+                        "rxmcst/s": round(float(rxmcst), 1) if rxmcst is not None and not pd.isna(rxmcst) else None,
+                        "util_rx%": round(float(util_rx), 1) if util_rx is not None and not pd.isna(util_rx) else None,
+                        "util_tx%": round(float(util_tx), 1) if util_tx is not None and not pd.isna(util_tx) else None,
+                        "util_comb%": round(float(util_comb), 1) if util_comb is not None and not pd.isna(util_comb) else None,
+                    }
+                    base_row.update(edev_vals)
+                    all_rows.append(base_row)
+                    if len(all_rows) >= (limit or 1000) + 5000:
+                        break
+                if len(all_rows) >= 5000:
+                    break
+            try:
+                anomalies = detect_anomalies(parsed, speed_label=speed_label or "1 Gbps", nics=nics if iface_filter else None)
+                for an in anomalies:
+                    if cutoff_ts and hasattr(an.start_time, "timestamp"):
+                        try:
+                            if an.start_time.timestamp() < cutoff_ts:
+                                continue
+                        except Exception:
+                            pass
+                    if threshold is not None and an.metric in ("%ifutil", "rxkB/s (Rx)", "txkB/s (Tx)", "rxkB/s", "txkB/s") and an.anomaly_type in ("Interface Saturation", "Bandwidth Saturation") and an.peak_value < float(threshold):
+                        continue
+                    anomalies_all.append({
+                        "host": host_key,
+                        "type": an.anomaly_type,
+                        "severity": an.severity,
+                        "iface": an.nic,
+                        "metric": an.metric,
+                        "peak": round(float(an.peak_value), 2),
+                        "start": str(an.start_time),
+                        "end": str(an.end_time),
+                        "duration_min": round(float(an.duration_minutes), 1),
+                        "desc": an.description,
+                    })
+            except Exception as e:
+                warnings.append(f"{host_key} anomalies error: {e}")
+
+            if len(all_rows) >= 5000:
+                warnings.append("row cap 5000 hit – narrow with -1h / --host / --iface / --limit")
+                break
+        if len(all_rows) >= 5000:
+            break
+
+    try:
+        all_rows.sort(key=lambda r: (r.get("timestamp") or "", r.get("host") or "", r.get("iface") or ""))
+    except Exception:
+        pass
+
+    lim = limit or 1000
+    hard = 5000
+    if len(all_rows) > hard:
+        all_rows = all_rows[:hard]
+        warnings.append(f"hard cap {hard}")
+    elif len(all_rows) > lim:
+        warnings.append(f"showing {lim}/{len(all_rows)} rows – use --limit to see more")
+        all_rows = all_rows[:lim]
+
+    base_cols = ["host","nic","iface","timestamp","time","%ifutil","pps","rxkB/s","txkB/s","rxpck/s","txpck/s","rxcmp/s","txcmp/s","rxmcst/s","util_rx%","util_tx%","util_comb%"]
+    edev_cols = ["rxerr/s","txerr/s","rxdrop/s","txdrop/s","coll/s","txcarr/s","rxfram/s","rxfifo/s","txfifo/s"]
+    has_edev = any(any(k in r for k in edev_cols) for r in all_rows)
+    cols = base_cols + (edev_cols if has_edev else []) + ["host_file"]
+    text_fn = None
+    if anomalies_all:
+        def _text(rows, full=False):
+            lines = [f"anomalies: {len(anomalies_all)} (use --threshold or --json for details)"]
+            for an in anomalies_all[:5]:
+                lines.append(f"  {an['severity']}: {an['type']} {an['host']}/{an['iface']} {an['peak']} {an['metric']} {an['start']}→{an['end']} {an['desc']}")
+            if len(anomalies_all) > 5:
+                lines.append(f"  ... {len(anomalies_all)-5} more (see json --format json for full)")
+            if warnings:
+                lines.extend(warnings[:5])
+            return "\n".join(lines)
+        text_fn = _text
+    else:
+        if warnings:
+            def _text2(rows, full=False):
+                return "\n".join(warnings[:5])
+            text_fn = _text2
+
+    empty_msg = "no intervals (narrow window or filter)" if not all_rows else "no SAR intervals"
+    return {"names": cols, "rows": all_rows, "sql": "-- link saturation detail (SAR DEV + %ifutil, EDEV if present, pps)", "warnings": warnings, "mode":"both", "anomalies": anomalies_all, "text": text_fn, "empty": empty_msg, "record": False, "inline_regs": False}
+
+
+def _build_no_deps_rows(dump_dir, window_secs, host_filter, iface_filter, limit):
+    from ..sar.dump import list_sar_sources, sar_text_from_sa_path, sar_text_from_sar_file
+    sources = list_sar_sources(dump_dir)
+    if not sources:
+        return {"names": ["info"], "rows": [{"info": "no SAR sources found"}], "sql": "-- no sources", "warnings": [], "mode":"both", "empty": "no SAR sources", "record": False, "inline_regs": False}
+    rows = []
+    for host_key, sa_files in sorted(sources.items()):
+        if not _host_matches(host_key, host_filter):
+            continue
+        for sa_path in sa_files[-1:]:
+            text = None
+            if sa_path.name.startswith("sar"):
+                text = sar_text_from_sar_file(sa_path)
+            else:
+                text = sar_text_from_sa_path(sa_path)
+            if not text:
+                rows.append({"host": host_key, "file": sa_path.name, "note": "sar binary present but `sar` CLI not installed – install sysstat to decode"})
+                continue
+            lines = text.splitlines()
+            for ln in lines[-50:]:
+                rows.append({"host": host_key, "file": sa_path.name, "sar_line": ln[:180]})
+            if len(rows) >= (limit or 200):
+                break
+    cols = ["host","file","sar_line","note"] if any("sar_line" in r for r in rows) else ["host","file","note"]
+    return {"names": cols, "rows": rows[: (limit or 1000)], "sql": "-- raw SAR slice (pandas not installed; pip install pandas numpy for ifutil table)", "warnings": ["pandas not installed – raw slice shown; `pip install ovnql[sar]` for full ifutil table"], "mode":"both", "empty": "no SAR slice", "record": False, "inline_regs": False}
+
+
+def _resolve_dump(ctx, a):
+    cand = None
+    for attr in ("ahv_dump","sar_dump","dump","ahv_dump_dir"):
+        cand = getattr(a, attr, None) or getattr(ctx.opts, attr, None) if ctx and hasattr(ctx, "opts") else getattr(a, attr, None)
+        if cand:
+            break
+    if not cand:
+        cand = getattr(ctx.opts, "ahv_dump", None) if ctx and hasattr(ctx, "opts") else None
+    if not cand:
+        import os
+        cand = os.environ.get("OVNQL_AHV_DUMP") or os.environ.get("AHV_DUMP") or os.environ.get("OVNQL_SAR_DUMP")
+    if cand:
+        return cand
+    try:
+        from ..sar.dump import autodiscover_dump_dir
+        return autodiscover_dump_dir(None)
+    except Exception:
+        return None
+
+@handler(
+    arg("window", nargs="?", help="time window like -1h (1m..30d); also --since -1h"),
+    arg("--since", dest="since", metavar="WINDOW", help="time window like -1h (alias for positional -1h)"),
+    arg("--window", dest="window_arg", metavar="WINDOW", help="alias for --since"),
+    arg("--from", dest="from_", metavar="WINDOW", help="alias for --since"),
+    arg("--range", dest="range", metavar="RANGE", help="time range (reserved, maps to --since)"),
+    arg("--host", dest="host_filter", metavar="HOST", help="filter to one AHV host IP/hostname (supports comma-separated list for 100s hosts, e.g. --host 10.35.140.65 or --host 10.35.140.65,10.35.140.66)"),
+    arg("--iface", dest="iface_filter", metavar="IFACE", help="filter to one interface (eth0, br0, tap, etc.)"),
+    arg("--speed", dest="speed", metavar="SPEED", help="link speed for util%% (1 Gbps, 10 Gbps, 25 Gbps, 40 Gbps, 100 Gbps; default 1 Gbps)"),
+    arg("--threshold", dest="threshold", type=float, metavar="PCT", help="only show where %%ifutil or bandwidth util >= PCT (Garuda warn 80, crit 90; e.g. --threshold 80)"),
+    arg("--anomalies-only", dest="anomalies_only", action="store_true", help="only show anomaly rows"),
+    arg("--detail", dest="detail", action="store_true", help="per-interval detail (time, %%ifutil, pps) instead of per-NIC summary; use with --host for 100s hosts"),
+    arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="dump dir containing ahv_gateway/.../files/var/log/sa (default auto-discover /home/nutanix/pc_dump_mini)"),
+    arg("--sar-dump", dest="sar_dump", metavar="DIR", help="alias for --ahv-dump"),
+    arg("--dump", dest="dump", metavar="DIR", help="alias for --ahv-dump"),
+)
+def saturation(ctx, a):
+    """Link saturation from SAR: NIC/host/time_range/%util/pps peak (AHV+PC, dump-only, OOM-safe; Garuda warn 80 crit 90; --host IP filter scales to 100s hosts)."""
+    try:
+        from ..idf.cadmus import install_local_oom_guard
+        install_local_oom_guard(900)
+    except Exception:
+        pass
+
+    dump_dir = _resolve_dump(ctx, a)
+
+    window_secs = None
+    cand = getattr(a, "since", None) or getattr(a, "window_arg", None) or getattr(a, "from_", None) or getattr(a, "range", None) or getattr(a, "window", None)
+    if cand:
+        cand = cand.strip().lstrip("-")
+        try:
+            from ..idf.cadmus import parse_window
+            window_secs = parse_window(cand)
+        except Exception as e:
+            return {"names": ["error"], "rows": [{"error": str(e)}], "sql": "-- window parse error", "warnings": [], "mode":"both", "empty": "bad window", "record": False, "inline_regs": False}
+
+    limit = getattr(ctx.opts, "limit", None) if ctx and hasattr(ctx, "opts") else None
+    if limit is None:
+        limit = getattr(a, "limit", None)
+    if limit is None:
+        limit = 1000
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 1000
+    if limit > 5000:
+        limit = 5000
+
+    if getattr(a, "anomalies_only", False):
+        if not _has_deps():
+            out = _build_no_deps_rows(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit)
+            out.update({"empty": "no anomalies (install pandas for full detection)", "record": False, "inline_regs": False})
+            return out
+        out = _build_summary_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None))
+        anomalies = out.get("anomalies") or []
+        cols = ["host","type","severity","iface","metric","peak","start","end","duration_min","desc"]
+        return {"names": cols, "rows": anomalies[:limit], "sql": "-- anomalies only (Garuda warn 80 crit 90)", "warnings": out.get("warnings",[]), "mode":"both", "empty": "no anomalies in window", "record": False, "inline_regs": False}
+
+    if not _has_deps():
+        return _build_no_deps_rows(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit)
+
+    try:
+        if getattr(a, "detail", False):
+            return _build_rows_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None))
+        return _build_summary_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None))
+    except Exception as e:
+        import traceback
+        return {"names": ["error"], "rows": [{"error": str(e), "trace": traceback.format_exc()[:1000]}], "sql": "-- saturation error", "warnings": [], "mode":"both", "empty": "error", "record": False, "inline_regs": False}
+
+# alias for forest leaf name "link" if someone does `show link`
+def link(ctx, a):
+    return saturation(ctx, a)

@@ -91,6 +91,14 @@ FOREST = {
         "interfaces-phys": Leaf("host:taps", "alias of tap (physical + tap)"),
         "nic": Leaf("host:taps", "alias of tap"),
         "nics": Leaf("host:taps", "alias of tap"),
+        # SAR link saturation – AHV+PC SAR ifutil + DEV/EDEV (dump-only, OOM-safe)
+        "link": {
+            "saturation": Leaf("sar:saturation", "link saturation from SAR: %ifutil + rxkB/s/txkB/s/rxcmp/s/txcmp/s/rxmcst/s per host/iface, -1h/--since/--host/--iface/--threshold/--anomalies-only (AHV+PC SAR dump-only, OOM-safe)"),
+        },
+        "links": {
+            "saturation": Leaf("sar:saturation", "alias of link saturation"),
+        },
+        "saturation": Leaf("sar:saturation", "alias of link saturation (SAR ifutil)"),
         # OVN-IC
         "az": Leaf("ic:az", "OVN-IC availability zones, gateways, ports and routes", "sb", ic="ic:az"),
         "gateways": Leaf("ic:gateways", "OVN-IC gateways, availability zones and tunnel endpoints", "sb", ic="ic:gateways"),
