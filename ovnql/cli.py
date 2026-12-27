@@ -140,6 +140,38 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
                     if is_live:
                         engine.warnings.append("IDF unavailable (no probe/idfcli) – showing OVN names")
             except: pass
+        # still expose project/shared/owner columns with Global defaults so table has them even without IDF
+        if p in (("show", "vpc"), ("show", "vpcs"), ("show", "routers"), ("show", "router"), ("show", "subnet"), ("show", "subnets"), ("show", "sw"), ("show", "switches"), ("show", "switch"), ("show", "ports"), ("show", "port")):
+            for r in rows:
+                r.setdefault("project", "Global")
+                r.setdefault("owner", "Global")
+                r.setdefault("owner_project", "Global")
+                r.setdefault("shared", "True")
+                r.setdefault("shared_with", "All")
+                r.setdefault("visible_projects", "All")
+                # also ensure vpc/subnet specific defaults
+                if p in (("show", "vpc"), ("show", "vpcs"), ("show", "routers"), ("show", "router")):
+                    r.setdefault("vpc_uuid", None)
+                    r.setdefault("vpc_categories", [])
+                    r.setdefault("router_id", None)
+                elif p in (("show", "subnet"), ("show", "subnets"), ("show", "sw"), ("show", "switches"), ("show", "switch")):
+                    r.setdefault("switch_uuid", None)
+                    r.setdefault("subnet_categories", [])
+                elif p in (("show", "ports"), ("show", "port")):
+                    for kk in ("vm","hostname","dhcp_ips","vm_categories","subnet_categories","vpc","vpc_uuid","vpc_categories","port_sets"):
+                        r.setdefault(kk, None)
+            for col in ("project", "owner", "owner_project", "shared", "shared_with", "visible_projects"):
+                if col not in names and any(r.get(col) for r in rows):
+                    names.append(col)
+            # also promote vpc/switch specific if needed
+            if p in (("show", "vpc"), ("show", "vpcs"), ("show", "routers"), ("show", "router")):
+                for col in ("vpc_uuid", "vpc_categories", "router_id", "overlay_uuid"):
+                    if col not in names and any(r.get(col) for r in rows):
+                        names.append(col)
+            elif p in (("show", "subnet"), ("show", "subnets"), ("show", "sw"), ("show", "switches"), ("show", "switch")):
+                for col in ("switch_uuid", "subnet_categories"):
+                    if col not in names and any(r.get(col) for r in rows):
+                        names.append(col)
         return
     # show vpc / routers
     if p in (("show", "vpc"), ("show", "vpcs"), ("show", "routers"), ("show", "router")):
@@ -148,6 +180,21 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
             r.setdefault("vpc_uuid", None)
             r.setdefault("vpc_categories", [])
             r.setdefault("router_id", None)
+            r.setdefault("project", None)
+            r.setdefault("owner", None)
+            r.setdefault("owner_project", None)
+            r.setdefault("shared", None)
+            r.setdefault("shared_with", None)
+            r.setdefault("visible_projects", None)
+        # build project name map once
+        try:
+            from .handlers.flow import _project_map as _pm, _shared_str as _ss, _owner_project_str as _ops, _visible_projects_str as _vps
+            _pmap = _pm(idf)
+        except Exception:
+            _pmap = {}
+            _ss = lambda row: "True" if not (row.get("project_uuid") or row.get("project_id")) or (row.get("project_uuid") or row.get("project_id") or "").lower() == "00000000-0000-0000-0000-000000000000" else "False"
+            _ops = lambda row, pmap: (lambda puuid: "Global" if not puuid or puuid.lower()=="00000000-0000-0000-0000-000000000000" else pmap.get(puuid.lower(), puuid))(str(row.get("project_uuid") or row.get("project_id") or "").strip())
+            _vps = lambda row, pmap: "All" if _ss(row)=="True" else _ops(row, pmap)
         has_any=False
         for r in rows:
             raw = r.get("vpc") or r.get("router")
@@ -192,12 +239,36 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
                         else:
                             new_subs.append(s)
                     r["subnets"]=new_subs
+                # project / shared / owner enrichment via IDF atlas_virtual_network
+                avn = idf.get("atlas_virtual_network_by_uuid", {}).get(overlay) or idf.get("atlas_virtual_network_by_uuid", {}).get(overlay.lower()) or {}
+                if avn:
+                    try:
+                        r["shared"] = _ss(avn)
+                        r["owner_project"] = _ops(avn, _pmap)
+                        r["visible_projects"] = _vps(avn, _pmap)
+                        r["project"] = r["owner_project"]
+                        r["owner"] = r["owner_project"]
+                        r["shared_with"] = r["visible_projects"]
+                    except Exception:
+                        pass
+                else:
+                    # fallback: global defaults when IDF has no project info
+                    r.setdefault("shared", "True")
+                    r.setdefault("owner_project", "Global")
+                    r.setdefault("visible_projects", "All")
+                    r.setdefault("project", "Global")
+                    r.setdefault("owner", "Global")
+                    r.setdefault("shared_with", "All")
             except Exception:
                 continue
         if has_any or any(r.get("vpc_uuid") for r in rows):
             for col in ("vpc_uuid", "vpc_categories", "router_id", "overlay_uuid"):
                 if col not in names and any(r.get(col) for r in rows):
                     names.append(col)
+        # always expose project/shared/owner columns when IDF available (or defaults)
+        for col in ("project", "owner", "owner_project", "shared", "shared_with", "visible_projects"):
+            if col not in names and any(r.get(col) for r in rows):
+                names.append(col)
         return
     # show subnet / switches
     if p in (("show", "subnet"), ("show", "subnets"), ("show", "sw"), ("show", "switches"), ("show", "switch")):
@@ -205,12 +276,28 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
             r.setdefault("switch_uuid", None)
             r.setdefault("subnet_categories", [])
             r.setdefault("subnet", r.get("subnet"))
+            r.setdefault("project", None)
+            r.setdefault("owner", None)
+            r.setdefault("owner_project", None)
+            r.setdefault("shared", None)
+            r.setdefault("shared_with", None)
+            r.setdefault("visible_projects", None)
+        try:
+            from .handlers.flow import _project_map as _pm2, _shared_str as _ss2, _owner_project_str as _ops2, _visible_projects_str as _vps2
+            _pmap2 = _pm2(idf)
+        except Exception:
+            _pmap2 = {}
+            _ss2 = lambda row: "True" if not (row.get("project_uuid") or row.get("project_id")) or (row.get("project_uuid") or row.get("project_id") or "").lower() == "00000000-0000-0000-0000-000000000000" else "False"
+            _ops2 = lambda row, pmap: (lambda puuid: "Global" if not puuid or puuid.lower()=="00000000-0000-0000-0000-000000000000" else pmap.get(puuid.lower(), puuid))(str(row.get("project_uuid") or row.get("project_id") or "").strip())
+            _vps2 = lambda row, pmap: "All" if _ss2(row)=="True" else _ops2(row, pmap)
         has_human=False
         has_cats=False
         for r in rows:
             raw_sw = r.get("switch")
+            sw_uuid = None
             if isinstance(raw_sw, str) and raw_sw.startswith("network_"):
                 uuid=raw_sw[8:]
+                sw_uuid = uuid
                 try:
                     si=subnet_info(uuid, idf)
                     if si.get("name"):
@@ -224,6 +311,26 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
                         r["subnet"]=si["cidr"]
                 except Exception:
                     pass
+            # project/shared/owner via virtual_network entity
+            if sw_uuid:
+                vn = idf.get("virtual_network_by_uuid", {}).get(sw_uuid) or idf.get("virtual_network_by_uuid", {}).get(sw_uuid.lower()) or {}
+                if vn:
+                    try:
+                        r["shared"] = _ss2(vn)
+                        r["owner_project"] = _ops2(vn, _pmap2)
+                        r["visible_projects"] = _vps2(vn, _pmap2)
+                        r["project"] = r["owner_project"]
+                        r["owner"] = r["owner_project"]
+                        r["shared_with"] = r["visible_projects"]
+                    except Exception:
+                        pass
+                else:
+                    r.setdefault("shared", "True")
+                    r.setdefault("owner_project", "Global")
+                    r.setdefault("visible_projects", "All")
+                    r.setdefault("project", "Global")
+                    r.setdefault("owner", "Global")
+                    r.setdefault("shared_with", "All")
             vpcs = r.get("vpcs") or r.get("vpc")
             if isinstance(vpcs, list):
                 new=[]
@@ -247,6 +354,9 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
             names.append("switch_uuid")
         if has_cats and "subnet_categories" not in names:
             names.append("subnet_categories")
+        for col in ("project", "owner", "owner_project", "shared", "shared_with", "visible_projects"):
+            if col not in names and any(r.get(col) for r in rows):
+                names.append(col)
         return
     # show ports / port
     if p in (("show", "ports"), ("show", "port")):
@@ -255,10 +365,18 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
             if _col not in names:
                 # will be added lazily if any row has it; but ensure rows have defaults
                 pass
+        try:
+            from .handlers.flow import _project_map as _pm3, _shared_str as _ss3, _owner_project_str as _ops3, _visible_projects_str as _vps3
+            _pmap3 = _pm3(idf)
+        except Exception:
+            _pmap3 = {}
+            _ss3 = lambda row: "True" if not (row.get("project_uuid") or row.get("project_id")) or (row.get("project_uuid") or row.get("project_id") or "").lower() == "00000000-0000-0000-0000-000000000000" else "False"
+            _ops3 = lambda row, pmap: (lambda puuid: "Global" if not puuid or puuid.lower()=="00000000-0000-0000-0000-000000000000" else pmap.get(puuid.lower(), puuid))(str(row.get("project_uuid") or row.get("project_id") or "").strip())
+            _vps3 = lambda row, pmap: "All" if _ss3(row)=="True" else _ops3(row, pmap)
         for r in rows:
             pname=r.get("port")
             # defaults so every row has consistent keys (override None from DB)
-            for k, dflt in (("vm", None), ("hostname", None), ("dhcp_ips", []), ("vm_categories", []), ("subnet_categories", []), ("vpc", None), ("vpc_uuid", None), ("vpc_categories", []), ("port_sets", [])):
+            for k, dflt in (("vm", None), ("hostname", None), ("dhcp_ips", []), ("vm_categories", []), ("subnet_categories", []), ("vpc", None), ("vpc_uuid", None), ("vpc_categories", []), ("port_sets", []), ("project", None), ("owner", None), ("owner_project", None), ("shared", None), ("shared_with", None), ("visible_projects", None)):
                 if r.get(k) is None:
                     r[k] = dflt
                 else:
@@ -277,6 +395,16 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
                             r["switch"]=si2["name"]
                     except Exception:
                         pass
+                # project fallback for non-port rows (e.g. router ports) so columns not empty
+                try:
+                    r.setdefault("shared", "True")
+                    r.setdefault("owner_project", "Global")
+                    r.setdefault("visible_projects", "All")
+                    r.setdefault("project", "Global")
+                    r.setdefault("owner", "Global")
+                    r.setdefault("shared_with", "All")
+                except Exception:
+                    pass
                 continue
             try:
                 vmn=vm_name_for_port(pname, idf)
@@ -348,6 +476,34 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
                                     r[kk] = det[kk]
                 except Exception:
                     pass
+                # project / shared / owner for port (prefer atlas_port project; fallback to vm; fallback to subnet VN)
+                try:
+                    proj_row = ap if ap.get("project_uuid") or ap.get("project_id") else None
+                    if not proj_row and ap.get("vm_uuid"):
+                        vm_raw2 = idf.get("vm_by_uuid", {}).get(ap["vm_uuid"]) or idf.get("vm_by_uuid", {}).get(ap["vm_uuid"].lower()) if ap.get("vm_uuid") else None
+                        if vm_raw2 and (vm_raw2.get("project_uuid") or vm_raw2.get("project_id")):
+                            proj_row = vm_raw2
+                    if not proj_row and ap.get("subnet_uuid"):
+                        vn2 = idf.get("virtual_network_by_uuid", {}).get(ap["subnet_uuid"]) or idf.get("virtual_network_by_uuid", {}).get(ap["subnet_uuid"].lower()) if ap.get("subnet_uuid") else None
+                        if vn2:
+                            proj_row = vn2
+                    if proj_row:
+                        r["shared"] = _ss3(proj_row)
+                        r["owner_project"] = _ops3(proj_row, _pmap3)
+                        r["visible_projects"] = _vps3(proj_row, _pmap3)
+                        r["project"] = r["owner_project"]
+                        r["owner"] = r["owner_project"]
+                        r["shared_with"] = r["visible_projects"]
+                    else:
+                        # global fallback when no project info
+                        r.setdefault("shared", "True")
+                        r.setdefault("owner_project", "Global")
+                        r.setdefault("visible_projects", "All")
+                        r.setdefault("project", "Global")
+                        r.setdefault("owner", "Global")
+                        r.setdefault("shared_with", "All")
+                except Exception:
+                    pass
                 # human switch
                 sw=r.get("switch")
                 if isinstance(sw, str) and sw.startswith("network_"):
@@ -382,9 +538,12 @@ def _enrich_idf(path, rows, names, opts=None, engine=None):
         for col in ("domain","cluster","host","host_ip","cvm_ip","bmc_ip","cluster_uuid","hypervisor"):
             if any(r.get(col) for r in rows) and col not in names:
                 names.append(col)
+        for col in ("project", "owner", "owner_project", "shared", "shared_with", "visible_projects"):
+            if any(r.get(col) for r in rows) and col not in names:
+                names.append(col)
         # ensure all rows have keys for newly promoted names (already defaulted)
         for r in rows:
-            for kk in ("domain","cluster","host","host_ip","cvm_ip","bmc_ip","cluster_uuid"):
+            for kk in ("domain","cluster","host","host_ip","cvm_ip","bmc_ip","cluster_uuid","project","owner","owner_project","shared","shared_with","visible_projects"):
                 r.setdefault(kk, None)
         return
     # show dhcp – human subnet name + VPC

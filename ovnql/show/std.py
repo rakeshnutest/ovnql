@@ -199,6 +199,21 @@ def _show_std(engine, sub, a):
                             if si.get("name"): human=si["name"]
                 except: pass
                 human_subs.append(human)
+            # project / shared / owner via IDF atlas_virtual_network
+            proj = "Global"; shared = "True"; vis = "All"
+            owner_proj = "Global"
+            if idf:
+                try:
+                    from ..handlers.flow import _project_map as _pm, _shared_str as _ss, _owner_project_str as _ops, _visible_projects_str as _vps
+                    pmap = _pm(idf)
+                    avn = idf.get("atlas_virtual_network_by_uuid", {}).get(overlay) or idf.get("atlas_virtual_network_by_uuid", {}).get(overlay.lower()) or {}
+                    if avn:
+                        shared = _ss(avn); owner_proj = _ops(avn, pmap); vis = _vps(avn, pmap); proj = owner_proj
+                    else:
+                        # fallback global when no IDF project info
+                        pass
+                except Exception:
+                    pass
             rows.append({
                 "vpc": vpc_human, "vpc_uuid": vpc_uuid, "router": rname, "subnets": human_subs, "subnet_uuids": subs, "ports_up": ports_up, "ports_total": ports_total,
                 "gateway_chassis": gws, "static_routes_count": len(r.get("static_routes") or []),
@@ -208,8 +223,9 @@ def _show_std(engine, sub, a):
                 "ovs_metadata": hex(n.key[r["_uuid"]]) if r["_uuid"] in n.key else None,
                 "external_ids": r.get("external_ids") or {},
                 "vpc_categories": vpc_cats,
+                "project": proj, "owner": owner_proj, "owner_project": owner_proj, "shared": shared, "shared_with": vis, "visible_projects": vis,
             })
-        cols = ["vpc", "vpc_uuid", "vpc_categories", "subnets", "ports_up", "ports_total", "gateway_chassis", "static_routes_count", "ovs_metadata"]
+        cols = ["vpc", "vpc_uuid", "vpc_categories", "subnets", "ports_up", "ports_total", "gateway_chassis", "static_routes_count", "ovs_metadata", "project", "owner", "owner_project", "shared", "shared_with", "visible_projects"]
         return {"names": cols, "rows": rows, "text": report.vpcs if sub in ("vpc", "vpcs") else None, "record": False, "empty": "no VPCs/routers found"}
 
     if sub in ("subnet", "subnets", "sw", "switches"):
@@ -254,14 +270,26 @@ def _show_std(engine, sub, a):
                     except: vpc_humans.append(r)
                 else:
                     vpc_humans.append(r)
+            # project / shared / owner via virtual_network
+            proj = "Global"; shared_sw = "True"; vis_sw = "All"; owner_sw = "Global"
+            if idf and subnet_uuid:
+                try:
+                    from ..handlers.flow import _project_map as _pm2, _shared_str as _ss2, _owner_project_str as _ops2, _visible_projects_str as _vps2
+                    pmap2 = _pm2(idf)
+                    vn = idf.get("virtual_network_by_uuid", {}).get(subnet_uuid) or idf.get("virtual_network_by_uuid", {}).get(subnet_uuid.lower()) or {}
+                    if vn:
+                        shared_sw = _ss2(vn); owner_sw = _ops2(vn, pmap2); vis_sw = _vps2(vn, pmap2); proj = owner_sw
+                except Exception:
+                    pass
             rows.append({
                 "switch": subnet_name, "switch_uuid": subnet_uuid or sw_name, "subnet": cidr, "vpc": ", ".join(vpc_humans) or None, "vpc_raw": ", ".join(routers) or None,
                 "ports_up": up, "ports_total": tot,
                 "tunnel_key": n.key.get(s["_uuid"]),
                 "ovs_metadata": hex(n.key[s["_uuid"]]) if s["_uuid"] in n.key else None,
                 "subnet_categories": subnet_cats,
+                "project": proj, "owner": owner_sw, "owner_project": owner_sw, "shared": shared_sw, "shared_with": vis_sw, "visible_projects": vis_sw,
             })
-        cols = ["switch", "subnet", "vpc", "subnet_categories", "ports_up", "ports_total", "ovs_metadata"]
+        cols = ["switch", "subnet", "vpc", "subnet_categories", "ports_up", "ports_total", "ovs_metadata", "project", "owner", "owner_project", "shared", "shared_with", "visible_projects"]
         return {"names": cols, "rows": rows, "text": None, "record": False, "empty": "no switches/subnets found"}
 
     if sub == "ports":
@@ -337,6 +365,27 @@ def _show_std(engine, sub, a):
                     si=subnet_info(sw[8:], idf)
                     if si.get("name"): human_sw=si["name"]
                 except: pass
+            # project / shared / owner for port
+            proj = "Global"; shared_p = "True"; vis_p = "All"; owner_p = "Global"
+            if idf:
+                try:
+                    from ..handlers.flow import _project_map as _pm3, _shared_str as _ss3, _owner_project_str as _ops3, _visible_projects_str as _vps3
+                    pmap3 = _pm3(idf)
+                    uuid_p = pname[5:] if pname.startswith("port_") else None
+                    ap3 = idf.get("atlas_port_by_uuid", {}).get(uuid_p) if uuid_p else None
+                    proj_row = ap3 if ap3 and (ap3.get("project_uuid") or ap3.get("project_id")) else None
+                    if not proj_row and ap3 and ap3.get("vm_uuid"):
+                        vmr = idf.get("vm_by_uuid", {}).get(ap3["vm_uuid"]) or idf.get("vm_by_uuid", {}).get(ap3["vm_uuid"].lower()) if ap3.get("vm_uuid") else None
+                        if vmr and (vmr.get("project_uuid") or vmr.get("project_id")):
+                            proj_row = vmr
+                    if not proj_row and ap3 and ap3.get("subnet_uuid"):
+                        vnr = idf.get("virtual_network_by_uuid", {}).get(ap3["subnet_uuid"]) or idf.get("virtual_network_by_uuid", {}).get(ap3["subnet_uuid"].lower()) if ap3.get("subnet_uuid") else None
+                        if vnr:
+                            proj_row = vnr
+                    if proj_row:
+                        shared_p = _ss3(proj_row); owner_p = _ops3(proj_row, pmap3); vis_p = _vps3(proj_row, pmap3); proj = owner_p
+                except Exception:
+                    pass
             rows.append({
                 "port": pname, "vm": vm_name or "-", "hostname": hostname_idf or ovn_hostname,
                 "switch": human_sw, "switch_raw": sw, "type": p.get("type") or "vm", "up": p.get("up"),
@@ -344,8 +393,9 @@ def _show_std(engine, sub, a):
                 "chassis": ch, "tunnel_ip": n.encap.get(ch, (None, None))[1] if ch else None,
                 "ovs_port_key": hex(n.port_key(pname)) if n.port_key(pname) is not None else None,
                 "vm_categories": vm_cats, "subnet_categories": subnet_cats, "vpc": vpc_human, "vpc_uuid": vpc_uuid, "vpc_categories": vpc_cats, "port_sets": port_sets,
+                "project": proj, "owner": owner_p, "owner_project": owner_p, "shared": shared_p, "shared_with": vis_p, "visible_projects": vis_p,
             })
-        cols = ["port", "vm", "hostname", "switch", "type", "up", "plain_ips", "dhcp_ips", "mac", "chassis", "tunnel_ip", "ovs_port_key", "vm_categories", "subnet_categories", "vpc", "vpc_uuid", "vpc_categories", "port_sets"]
+        cols = ["port", "vm", "hostname", "switch", "type", "up", "plain_ips", "dhcp_ips", "mac", "chassis", "tunnel_ip", "ovs_port_key", "vm_categories", "subnet_categories", "vpc", "vpc_uuid", "vpc_categories", "port_sets", "project", "owner", "owner_project", "shared", "shared_with", "visible_projects"]
         return {"names": cols, "rows": rows, "text": None, "record": False, "empty": "no ports found"}
 
     if sub == "port":
@@ -404,6 +454,27 @@ def _show_std(engine, sub, a):
                     host_ip=det.get("host_ip"); cvm_ip=det.get("cvm_ip"); bmc_ip=det.get("bmc_ip")
                     cluster_uuid=det.get("cluster_uuid"); hypervisor=det.get("hypervisor"); node_status=det.get("node_status")
             except: pass
+        # project / shared / owner for single port
+        proj1 = "Global"; shared1 = "True"; vis1 = "All"; owner1 = "Global"
+        if idf:
+            try:
+                from ..handlers.flow import _project_map as _pm4, _shared_str as _ss4, _owner_project_str as _ops4, _visible_projects_str as _vps4
+                pmap4 = _pm4(idf)
+                uuid1 = pname[5:] if pname.startswith("port_") else None
+                ap1 = idf.get("atlas_port_by_uuid", {}).get(uuid1) if uuid1 else None
+                proj_row1 = ap1 if ap1 and (ap1.get("project_uuid") or ap1.get("project_id")) else None
+                if not proj_row1 and ap1 and ap1.get("vm_uuid"):
+                    vmr1 = idf.get("vm_by_uuid", {}).get(ap1["vm_uuid"]) or idf.get("vm_by_uuid", {}).get(ap1["vm_uuid"].lower()) if ap1.get("vm_uuid") else None
+                    if vmr1 and (vmr1.get("project_uuid") or vmr1.get("project_id")):
+                        proj_row1 = vmr1
+                if not proj_row1 and ap1 and ap1.get("subnet_uuid"):
+                    vnr1 = idf.get("virtual_network_by_uuid", {}).get(ap1["subnet_uuid"]) or idf.get("virtual_network_by_uuid", {}).get(ap1["subnet_uuid"].lower()) if ap1.get("subnet_uuid") else None
+                    if vnr1:
+                        proj_row1 = vnr1
+                if proj_row1:
+                    shared1 = _ss4(proj_row1); owner1 = _ops4(proj_row1, pmap4); vis1 = _vps4(proj_row1, pmap4); proj1 = owner1
+            except Exception:
+                pass
         row = {
             "port": pname, "vm": vm_name, "hostname": (hostname_idf or ovn_hostname or "").strip().strip('"').strip("'") or None,
             "switch": subnet_name, "switch_raw": sw, "type": p.get("type") or "vm", "up": p.get("up"),
@@ -414,6 +485,7 @@ def _show_std(engine, sub, a):
             "ovs_port_key": hex(n.port_key(pname)) if n.port_key(pname) is not None else None,
             "options": p.get("options") or {}, "external_ids": p.get("external_ids") or {},
             "uuid": p["_uuid"], "vm_categories": vm_cats, "subnet_categories": subnet_cats, "vpc": vpc_human, "vpc_uuid": vpc_uuid, "vpc_categories": vpc_cats, "port_sets": port_sets,
+            "project": proj1, "owner": owner1, "owner_project": owner1, "shared": shared1, "shared_with": vis1, "visible_projects": vis1,
         }
         return {"names": list(row.keys()), "rows": [row], "text": None, "record": True, "empty": "port not found"}
 

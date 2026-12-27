@@ -27,6 +27,16 @@ categories and host_ip/cvm_ip/bmc_ip via the chassis→node→cluster map.
 is a record for one port showing switch, gateway, port-groups, address-sets,
 NAT/LB, ACLs (with raw_match) and SB chassis/tunnel details.
 .PP
+Project ownership columns are always shown:
+.BR project / owner / owner_project
+(the owning project name or Global), and
+.BR shared / shared_with / visible_projects
+(whether the port/VPC/subnet is shared with all projects). They come from
+the IDF atlas entity (\fBatlas_port.project_uuid\fR → \fBproject.name\fR,
+falling back to VM or subnet project when the port has no direct project).
+Without IDF they show as
+.BR Global / True / All .
+.PP
 Data source is live OVSDB by default ( NB on
 .B unix:/var/run/ovn/ovnnb_db.sock
 and equivalent SB), plus

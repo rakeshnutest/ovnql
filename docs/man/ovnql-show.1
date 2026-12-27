@@ -51,14 +51,23 @@ and
 .TP
 .B show vpc / routers
 VPCs (NB Logical_Routers) and their subnets; IDF shows human names + categories.
+Always includes
+.BR project / shared / owner
+columns (Global/True/All without IDF).
 .TP
 .B show sw / subnet
 Switches (Logical_Switches) and their hosts, routers, ACL counts.
+Always includes
+.BR project / shared / owner
+columns (Global/True/All without IDF).
 .TP
 .B show ports / port <name>
 All LSPs with VM/DHCP/host columns (IDF) and SB-chassis; single
 .BR "show port <name>"
 is a record with inport/outport NAT/PBR/LB/ACLs.
+Always includes
+.BR project / shared / owner
+columns (Global/True/All without IDF).
 .TP
 .B show link saturation
 SAR %ifutil + pps per host/iface (AHV+PC, dump-only, OOM-safe). See
