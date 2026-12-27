@@ -4,8 +4,16 @@ import subprocess
 import pytest
 
 
+def _ovnql_cmd():
+    import shutil, sys
+    bin_path = shutil.which("ovnql")
+    if bin_path:
+        return ["ovnql"]
+    return [sys.executable, "-m", "ovnql"]
+
+
 def ql(*w):
-    p = subprocess.run(["ovnql", "--demo", "--json", *w], capture_output=True, text=True)
+    p = subprocess.run([*_ovnql_cmd(), "--demo", "--json", *w], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     return json.loads(p.stdout)
 
