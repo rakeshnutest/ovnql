@@ -417,7 +417,11 @@ def _build_lacp_rows(ctx, a):
         modes = set(r["bond_mode"] for r in rows if r["bond_mode"] not in ("","-"))
         if len(modes)==1:
             warns.append(f"cluster bond_mode={next(iter(modes))} on all hosts")
-        return {"names": cols, "rows": sorted(rows, key=lambda r: (r["host_ip"], r["bond"])), "sql": f"-- lacp from {dump_dir}", "warnings": warns, "mode": "both", "inline_regs": False, "record": False, "empty": "no bonds in dump", "text": None}
+        # always render full (no 70-char truncate) — bond LLDP/members are long by design
+        def _lacp_text(rows_, full=False):
+            from ..render import render
+            return render("table", cols, rows_, False, True)
+        return {"names": cols, "rows": sorted(rows, key=lambda r: (r["host_ip"], r["bond"])), "sql": f"-- lacp from {dump_dir}", "warnings": warns, "mode": "both", "inline_regs": False, "record": False, "empty": "no bonds in dump", "text": _lacp_text}
     except Exception as e:
         import traceback
         return {"names": ["error"], "rows": [{"error": str(e), "trace": traceback.format_exc()[:1200]}], "sql": "-- lacp error", "warnings": [], "mode": "both", "inline_regs": False, "record": False, "empty": "error", "text": None}
