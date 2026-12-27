@@ -184,17 +184,34 @@ class IdfSource:
             if out:
                 return out
         # allow injection for tests
-        if self.idfcli_candidates is not None:
-            old = IDFCLI_CANDIDATES[:]
-            try:
-                globals()["IDFCLI_CANDIDATES"] = self.idfcli_candidates
+        # If caller explicitly supplied probe_dirs (e.g. test fixture),
+        # honour that isolation and do NOT consult live idfcli – otherwise
+        # a PC with a real IDF would shadow the fixture.
+        if self.probe_dirs is None:
+            if self.idfcli_candidates is not None:
+                old = IDFCLI_CANDIDATES[:]
+                try:
+                    globals()["IDFCLI_CANDIDATES"] = self.idfcli_candidates
+                    data = _load_via_idfcli(types)
+                    if data: return data
+                finally:
+                    globals()["IDFCLI_CANDIDATES"] = old
+            else:
                 data = _load_via_idfcli(types)
                 if data: return data
-            finally:
-                globals()["IDFCLI_CANDIDATES"] = old
         else:
-            data = _load_via_idfcli(types)
-            if data: return data
+            # explicit probe_dirs – still respect an explicit empty idfcli_candidates
+            # that a test may use to force probe-only, but by default skip idfcli
+            if self.idfcli_candidates is not None and len(self.idfcli_candidates) == 0:
+                pass
+            elif self.idfcli_candidates is not None:
+                old = IDFCLI_CANDIDATES[:]
+                try:
+                    globals()["IDFCLI_CANDIDATES"] = self.idfcli_candidates
+                    data = _load_via_idfcli(types)
+                    if data: return data
+                finally:
+                    globals()["IDFCLI_CANDIDATES"] = old
         # probe fallback
         probe_dirs = self._probe()
         if not probe_dirs:
