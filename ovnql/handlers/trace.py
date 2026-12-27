@@ -340,8 +340,19 @@ def _switch_arp_info(n, sw_name, in_port, out_port):
     return notes
 
 
-def _tcpdump_plan(hops, src_port, dst_port, proto, dport, sport):
-    """Generate stage-by-stage tcpdump commands for every host along the path."""
+def _tcpdump_plan(hops, src_port, dst_port, proto, dport, sport, host_ovs_map=None):
+    """Generate stage-by-stage tcpdump commands for every host along the path.
+
+    When host_ovs_map is provided (iface-id → {tap, ofport}), the placeholder
+    <vm-iface> is replaced with the real tap device + ofport.
+    """
+    def _tap_for(port):
+        if not host_ovs_map or not port:
+            return None, None
+        info = host_ovs_map.get(port)
+        if not info:
+            return None, None
+        return info.get("tap"), info.get("ofport")
     stages = []
     if not hops:
         return stages
@@ -357,13 +368,24 @@ def _tcpdump_plan(hops, src_port, dst_port, proto, dport, sport):
             ],
         })
     else:
-        stages.append({
-            "stage": "1. Source host (VM ingress to br-int)",
-            "host": src_host,
-            "commands": [
+        tap, ofport = _tap_for(src_port)
+        if tap:
+            of_str = f" (ofport {ofport})" if ofport is not None and ofport != -1 else ""
+            cmds = [
+                f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{src_port}"  # → {tap}{of_str} on {src_host}',
+                f'tcpdump -i {tap} -nn -vv "{bpf_in}"  # VM {src_port} ingress to br-int{of_str}',
+            ]
+        else:
+            cmds = [
                 f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{src_port}"',
                 f'tcpdump -i <vm-iface> -nn -vv "{bpf_in}"',
-            ],
+            ]
+            if host_ovs_map is not None:
+                cmds[1] += "  # live tap/ofport not fetched – port down or host unreachable (see `show host-ovs --with-host`)"
+        stages.append({
+            "stage": f"1. Source host (VM ingress to br-int)",
+            "host": src_host,
+            "commands": cmds,
         })
 
     idx = 2
@@ -404,11 +426,23 @@ def _tcpdump_plan(hops, src_port, dst_port, proto, dport, sport):
             bpf_nf = _pkt_bpf(h["src_ip"], h["dst_ip"], proto, dport, sport)
             cmds = []
             if h.get("in_port"):
-                cmds.append(f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{h["in_port"]}"')
-                cmds.append(f'tcpdump -i <nf-in-iface> -nn -vv "{bpf_nf}"   # packet entering network function {h["device"]}')
+                tap, ofport = _tap_for(h["in_port"])
+                if tap:
+                    of_str = f" (ofport {ofport})" if ofport not in (None, -1) else ""
+                    cmds.append(f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{h["in_port"]}"  # → {tap}{of_str}')
+                    cmds.append(f'tcpdump -i {tap} -nn -vv "{bpf_nf}"   # packet entering network function {h["device"]}{of_str}')
+                else:
+                    cmds.append(f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{h["in_port"]}"')
+                    cmds.append(f'tcpdump -i <nf-in-iface> -nn -vv "{bpf_nf}"   # packet entering network function {h["device"]}')
             if h.get("out_port"):
-                cmds.append(f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{h["out_port"]}"')
-                cmds.append(f'tcpdump -i <nf-out-iface> -nn -vv "{bpf_nf}"   # packet re-injected from network function {h["device"]}')
+                tap, ofport = _tap_for(h["out_port"])
+                if tap:
+                    of_str = f" (ofport {ofport})" if ofport not in (None, -1) else ""
+                    cmds.append(f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{h["out_port"]}"  # → {tap}{of_str}')
+                    cmds.append(f'tcpdump -i {tap} -nn -vv "{bpf_nf}"   # packet re-injected from network function {h["device"]}{of_str}')
+                else:
+                    cmds.append(f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{h["out_port"]}"')
+                    cmds.append(f'tcpdump -i <nf-out-iface> -nn -vv "{bpf_nf}"   # packet re-injected from network function {h["device"]}')
             stages.append({
                 "stage": f"{idx}. Network Function ({h['action']}): {h['device']}",
                 "host": h.get("chassis") or "<nf-host>",
@@ -436,13 +470,24 @@ def _tcpdump_plan(hops, src_port, dst_port, proto, dport, sport):
                 if bp.isdigit():
                     lb_dport = int(bp)
         bpf_dst = _pkt_bpf(last["src_ip"], last["dst_ip"], proto, lb_dport, sport)
+        tap, ofport = _tap_for(ep_port)
+        if tap:
+            of_str = f" (ofport {ofport})" if ofport not in (None, -1) else ""
+            cmds = [
+                f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{ep_port}"  # → {tap}{of_str} on {last.get("chassis") or "<dst-host>"}',
+                f'tcpdump -i {tap} -nn -vv "{bpf_dst}"  # VM {ep_port} egress from br-int{of_str}',
+            ]
+        else:
+            cmds = [
+                f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{ep_port}"',
+                f'tcpdump -i <dst-iface> -nn -vv "{bpf_dst}"',
+            ]
+            if host_ovs_map is not None:
+                cmds[1] += "  # live tap/ofport not fetched – host unreachable or port down"
         stages.append({
             "stage": f"{idx}. Destination host (VM egress from br-int)",
             "host": last.get("chassis") or "<dst-host>",
-            "commands": [
-                f'ovs-vsctl --columns=name,ofport find Interface external_ids:iface-id="{ep_port}"',
-                f'tcpdump -i <dst-iface> -nn -vv "{bpf_dst}"',
-            ],
+            "commands": cmds,
         })
     return stages
 
@@ -720,6 +765,9 @@ TRACE_ROW_COLS = {
     SPORT,
     arg("--both", action="store_true", help="trace both directions (default)"),
     arg("--one-way", action="store_true", help="trace only the forward direction (from -> to)"),
+    arg("--with-host", dest="with_host", action="store_true", help="SSH to AHV and fill real tap/ofport in tcpdump plan (requires host SSH via PC→CVM→AHV)"),
+    arg("--host-user", dest="host_user", metavar="USER", help="SSH user for AHV hosts (default: nutanix)"),
+    arg("--ssh-opts", dest="ssh_opts", metavar="OPTS", help="extra ssh -o options for host fetch"),
 )
 def trace(ctx, a):
     src_arg = a.src or a.src_pos
@@ -753,6 +801,64 @@ def trace(ctx, a):
     if not a.one_way:
         dir_pairs.append((d2, dst_port, dst_ips, src_port, src_ips))
 
+    # Optional host OVS live fetch for tap/ofport enrichment
+    host_ovs_map = None
+    if getattr(a, "with_host", False):
+        try:
+            from ..host_ovs import fetch_all_hosts
+            # Collect chassis – try SQL first, fallback to pure Net (demo/live without SQL engine)
+            eng0 = ctx.engine
+            chassis_hosts = []
+            try:
+                rows0, _ = eng0.query("SELECT chassis, hostname, tunnel_ip FROM ovn_views.chassis", [])
+                for r in rows0:
+                    tip = r["tunnel_ip"]
+                    if isinstance(tip, list):
+                        tip = tip[0] if tip else None
+                    if isinstance(tip, str) and "," in tip:
+                        tip = tip.split(",")[0].strip()
+                    chassis_hosts.append({"chassis": r["chassis"], "hostname": r["hostname"], "host_ip": tip, "tunnel_ip": tip})
+            except Exception:
+                # pure-Python fallback (demo mode): derive from Net
+                from ..handlers.routing import load_net as _load_net
+                try:
+                    nn = _load_net(eng0)
+                    for lbl, (enc_type, ip) in (nn.encap or {}).items():
+                        chassis_hosts.append({"chassis": lbl, "hostname": lbl, "host_ip": ip, "tunnel_ip": ip})
+                    # also enrich hostname from data if available
+                    for ch in nn.data.get(("ovn_sb", "Chassis"), []):
+                        from ..paths import _chassis_label as _lbl2
+                        lbl2 = _lbl2(ch)
+                        for h in chassis_hosts:
+                            if h["chassis"] == lbl2 and ch.get("hostname"):
+                                h["hostname"] = ch["hostname"]
+                except Exception:
+                    pass
+            # IDF enrichment for cvm_ip
+            try:
+                from ..idf import host_details_for_chassis
+                from ..idf.source import IdfSource
+                snap_idf = getattr(ctx.engine, "_snapshot_idf", None) or getattr(ctx.opts, "_snapshot_idf", None)
+                idf_src = IdfSource(snapshot_data=snap_idf) if snap_idf else IdfSource()
+                idf = idf_src.load()
+                for h in chassis_hosts:
+                    det = host_details_for_chassis(h["chassis"], h["tunnel_ip"], idf) or {}
+                    if det.get("cvm_ip"):
+                        h["cvm_ip"] = det["cvm_ip"]
+            except Exception:
+                pass
+            if chassis_hosts:
+                host_results = fetch_all_hosts(chassis_hosts, user=getattr(a, "host_user", None) or "nutanix", ssh_opts=getattr(a, "ssh_opts", None) or "", timeout=6)
+                # Flatten to iface-id → {tap, ofport}
+                host_ovs_map = {}
+                for res in host_results.values():
+                    for iface_id, info in (res.get("interfaces") or {}).items():
+                        host_ovs_map[iface_id] = info
+            else:
+                host_ovs_map = {}
+        except Exception:
+            host_ovs_map = None
+
     reports, flat_rows, missing_notes, cache = [], [], [], {}
 
     def _run_path(direction_label, tkey, sp, sip, dp, dip, ver, gw_override=None, ecmp_index=0, lb_index=0):
@@ -769,6 +875,24 @@ def trace(ctx, a):
             if h["device_type"] in ("endpoint", "switch", "router", "sfc", "external"):
                 h["in_iface"] = _iface_details(n, h["device_type"], h.get("in_port"))
                 h["out_iface"] = _iface_details(n, h["device_type"], h.get("out_port"))
+                # Annotate live tap/ofport when available
+                if host_ovs_map:
+                    for side in ("in_port", "out_port"):
+                        port = h.get(side)
+                        if port and port in host_ovs_map:
+                            info = host_ovs_map[port]
+                            tap = info.get("tap")
+                            ofport = info.get("ofport")
+                            if tap:
+                                h[f"{side}_tap"] = tap
+                                h[f"{side}_ofport"] = ofport
+                                base = h["in_iface"] if side == "in_port" else h["out_iface"]
+                                base = base or port
+                                enriched = f"{base}  tap={tap} ofport={ofport}" if ofport not in (None, -1) else f"{base}  tap={tap}"
+                                if side == "in_port":
+                                    h["in_iface"] = enriched
+                                else:
+                                    h["out_iface"] = enriched
             if h["device_type"] == "switch":
                 h["subnet"] = _switch_subnet(n, h["device"])
                 h["sw_arp_notes"] = _switch_arp_info(n, h["device"], h["in_port"], h["out_port"])
@@ -789,7 +913,7 @@ def trace(ctx, a):
             "proto": disp_proto, "dport": dport, "hosts": hosts,
             "conditional": any(h["conditional"] for h in hops),
             "hops": hops,
-            "tcpdump": _tcpdump_plan(hops, sp, dp, disp_proto, dport, sport),
+            "tcpdump": _tcpdump_plan(hops, sp, dp, disp_proto, dport, sport, host_ovs_map=host_ovs_map),
         })
         for h in hops:
             flat_rows.append({

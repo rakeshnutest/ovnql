@@ -73,6 +73,11 @@ FOREST = {
         "vpn": Leaf("overlay:vpn", "tunnels between chassis and IPsec state", "sb"),
         "tunnels": Leaf("overlay:tunnels", "VNI to switch/router map with tunnel endpoints", "sb", ic="ic:tunnels"),
         "chassis": Leaf("overlay:chassis", "hypervisors, tunnels, config lag", "sb", ic="ic:gateways"),
+        "host": Leaf("host:hosts", "AHV hosts (chassis + host_ip/cvm_ip/bmc_ip via IDF)"),
+        "hosts": Leaf("host:hosts", "AHV hosts (chassis + host_ip/cvm_ip/bmc_ip via IDF)"),
+        "host-ovs": Leaf("host:host_ovs", "per-host OVS ports: OVN port → bridge/tap/ofport (live via --with-host)"),
+        "host-bridges": Leaf("host:host_ovs", "per-host OVS bridges (alias of host-ovs)"),
+        "ovs": Leaf("host:host_ovs", "per-host OVS ports (alias of host-ovs)"),
         # OVN-IC
         "az": Leaf("ic:az", "OVN-IC availability zones, gateways, ports and routes", "sb", ic="ic:az"),
         "gateways": Leaf("ic:gateways", "OVN-IC gateways, availability zones and tunnel endpoints", "sb", ic="ic:gateways"),

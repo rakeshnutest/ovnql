@@ -962,6 +962,50 @@ def _run_flow(words, opts, engine):
     }
 
 
+def _is_show_host(words):
+    if len(words) >= 2 and words[0] == "show" and words[1] in ("host", "hosts", "host-ovs", "host_ovs", "host-bridges", "host_bridges", "ovs", "host_bridges"):
+        return True
+    # also handle dash variants
+    if len(words) >= 2 and words[0] == "show" and words[1].replace("_","-") in ("host-ovs","host-bridges"):
+        return True
+    return False
+
+def _run_show_host(words, opts, engine):
+    # delegate to Python-only builder (works in both live and demo, no SQL)
+    sub = words[1].replace("_","-") if len(words) > 1 else ""
+    rest = words[2:] if len(words) > 2 else []
+    # resolve via forest to parse args correctly
+    from . import forest as _forest
+    from .cli import leaf_parser, Context
+    path, leaf, _ = _forest.resolve(words[:2] if sub in ("host","hosts") else words[:2])
+    # for host-ovs etc, resolve full prefix (show host-ovs)
+    try:
+        path2, leaf2, rest2 = _forest.resolve(words)
+        path, leaf, rest = path2, leaf2, rest2
+    except Exception:
+        pass
+    fn = leaf.load()
+    args = leaf_parser(path, leaf, fn).parse_args(rest)
+    ctx = Context(engine, opts)
+    # Build rows purely via Python using engine.fetch / Net
+    # Use helpers from host handler module if present, else inline
+    try:
+        from .handlers.host import _build_host_rows, _build_host_ovs_rows
+        if sub in ("host","hosts"):
+            return _build_host_rows(ctx, args)
+        else:
+            return _build_host_ovs_rows(ctx, args)
+    except Exception as e:
+        # fallback: try handler directly (it returns Query requiring SQL) – convert via _run_flow style
+        q = fn(ctx, args)
+        import json as _json
+        raw = q.params[0] if getattr(q, "params", None) else "[]"
+        rrows = _json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+        if not isinstance(rrows, list):
+            rrows=[rrows] if isinstance(rrows, dict) else []
+        names = q.columns or (list(rrows[0].keys()) if rrows else [])
+        return {"names": names, "rows": rrows, "sql": getattr(q, "sql", ""), "warnings": getattr(engine,"warnings",[]), "mode": getattr(engine,"mode","both"), "inline_regs": False, "record": getattr(q,"record",False), "empty": getattr(q,"empty","no rows"), "text": getattr(q,"text",None)}
+
 def _is_show_port_set(words):
     if len(words) >= 2 and words[0] == "show" and words[1] in ("port_set", "port-set", "portset", "port-sets", "port_sets", "port-sets"):
         return True
@@ -1266,6 +1310,8 @@ def run(words, opts, engine):
         return _run_show_port_align(words, opts, engine)
     if _is_show_port_set(words):
         return _run_show_port_set(words, opts, engine)
+    if _is_show_host(words):
+        return _run_show_host(words, opts, engine)
     path, leaf, rest = forest.resolve(words)
     # normalize sugar: -24h -> --window 24h, bare fail/discovered -> --fail/--discovered
     try:
@@ -1485,6 +1531,13 @@ def main(argv=None):
     # single quoted command like ovnql "flow policies list" -> split it (pipe case already handled)
     if len(argv) == 1 and " " in argv[0] and "|" not in argv[0]:
         argv = split(argv[0])
+    # also handle `ovnql --demo "show host hv1"` style where one arg contains spaces after flags
+    # Only split if the arg looks like an ovnql command, not a SQL query string
+    _cmd_prefixes = ("show ", "verify ", "trace ", "sql ", "discovered", "observed", "flow", "handlers")
+    for _i, _a in enumerate(list(argv)):
+        if " " in _a and not _a.startswith("-") and "|" not in _a and _a.lstrip().startswith(_cmd_prefixes):
+            argv = argv[:_i] + split(_a) + argv[_i+1:]
+            break
     opts = argparse.Namespace(format="json" if "--json" in argv else None)
     try:
         opts, words = shared().parse_known_args(argv)
