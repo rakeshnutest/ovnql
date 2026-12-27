@@ -90,7 +90,54 @@ def _status_from_util(peak: float | None, th_warn=80.0, th_crit=90.0) -> str:
         return "WARNING"
     return "OK"
 
-def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limit, speed_label, threshold, per_host_detail=False):
+def _lldp_lookup(dump_dir: str | None) -> dict:
+    """Return {(host_ip, iface): 'tor:tor_port'} from AHV dump lldpctl if available."""
+    if not dump_dir:
+        return {}
+    try:
+        from ..host_ovs_dump import dump_lacp
+        data = dump_lacp(dump_dir)
+        out = {}
+        for hip, info in (data or {}).items():
+            for iface, ent in (info.get("lldp") or {}).items():
+                tor = ent.get("tor") or ""
+                port = ent.get("tor_port") or ""
+                if tor or port:
+                    out[(hip, iface)] = f"{tor}:{port}" if tor and port else (tor or port)
+                    out[(hip, iface.lower())] = out[(hip, iface)]
+        return out
+    except Exception:
+        return {}
+
+
+def _make_thresholds(base_thresh, override_pct: float | None):
+    """Garuda-faithful: if --threshold PCT given, use it for bandwidth/ifutil/error/drop uniformly."""
+    if override_pct is None:
+        return base_thresh
+    try:
+        pct = float(override_pct)
+    except Exception:
+        return base_thresh
+    from dataclasses import replace
+    # keep Garuda critically offset: crit = warn +10 unless already >=90
+    warn = pct
+    crit = pct + 10 if pct < 90 else pct
+    if crit > 100:
+        crit = 100
+    # only override percent-based thresholds; error/drop are absolute pps (default 1.0) – don't map 80 onto them
+    return replace(base_thresh, bandwidth_saturation_pct=warn, ifutil_warning=warn, ifutil_critical=crit, packet_flood_pps=override_pct if override_pct and override_pct < 1000 else base_thresh.packet_flood_pps)
+
+
+def _fmt_anomaly_ts(ts) -> str:
+    try:
+        if hasattr(ts, "strftime"):
+            return ts.strftime("%Y-%m-%d %H:%M:%S")
+        return str(ts)
+    except Exception:
+        return str(ts)
+
+
+def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limit, speed_label, threshold, fail_only=False, per_host_detail=False):
     """Summary: 1 row per host/NIC with time range, %util peak/avg, pps peak – scales to 100s hosts."""
     from ..sar.dump import list_sar_sources, sar_text_from_sa_path, sar_text_from_sar_file, filter_text_by_window
     from ..sar.parser import parse_sar_text
@@ -108,9 +155,10 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
     now = time.time()
     cutoff_ts = (now - window_secs) if window_secs else None
     cap = link_capacity_kbps(speed_label or "1 Gbps")
-    th = DEFAULT_THRESHOLDS
+    th = _make_thresholds(DEFAULT_THRESHOLDS, threshold)
     warn_thr = th.ifutil_warning
     crit_thr = th.ifutil_critical
+    lldp_map = _lldp_lookup(dump_dir)
 
     # per host/nic aggregated DF chunks: {(host_key, nic): [DFs]}
     nic_chunks: Dict[tuple, List[pd.DataFrame]] = {}
@@ -174,9 +222,9 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
                     df = df.tail(3000)
                 key = (host_key, nic)
                 nic_chunks.setdefault(key, []).append(df)
-            # anomalies per file (to keep windows correct)
+            # anomalies per file (Garuda-faithful: threshold overrides detector thresholds)
             try:
-                anomalies = detect_anomalies(parsed, speed_label=speed_label or "1 Gbps", nics=nics if iface_filter else None)
+                anomalies = detect_anomalies(parsed, speed_label=speed_label or "1 Gbps", thresholds=th, nics=nics if iface_filter else None)
                 for an in anomalies:
                     if cutoff_ts and hasattr(an.start_time, "timestamp"):
                         try:
@@ -184,9 +232,16 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
                                 continue
                         except Exception:
                             pass
-                    # threshold on %ifutil-based saturation only (Garuda: Interface Saturation %ifutil >=80); bandwidth vs synthetic 1Gbps is not saturation
-                    if threshold is not None and an.anomaly_type == "Interface Saturation" and an.metric == "%ifutil" and an.peak_value < float(threshold):
+                    # fail filter: only warning/critical (drop info)
+                    if fail_only and an.severity not in ("warning", "critical"):
                         continue
+                    # additional post-filter for generic threshold: drop anomalies below --threshold (covers error/drop >=80 when requested)
+                    if threshold is not None and an.peak_value is not None:
+                        try:
+                            if float(an.peak_value) < float(threshold) and an.anomaly_type in ("Bandwidth Saturation", "Interface Saturation", "Packet Drops", "Error Spike", "Packet Flood"):
+                                continue
+                        except Exception:
+                            pass
                     anomalies_all.append({
                         "host": host_key,
                         "type": an.anomaly_type,
@@ -194,8 +249,8 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
                         "iface": an.nic,
                         "metric": an.metric,
                         "peak": round(float(an.peak_value), 2),
-                        "start": str(an.start_time),
-                        "end": str(an.end_time),
+                        "start": _fmt_anomaly_ts(an.start_time),
+                        "end": _fmt_anomaly_ts(an.end_time),
                         "duration_min": round(float(an.duration_minutes), 1),
                         "desc": an.description,
                     })
@@ -273,9 +328,34 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
             peak_ifutil = None
             avg_ifutil = None
             util_src = None
-        # threshold filter: Garuda defines saturation as %ifutil >=80 (sar kernel util), not synthetic bandwidth vs default 1Gbps
-        peak_for_threshold = peak_ifutil
-        if threshold is not None and peak_for_threshold is not None and peak_for_threshold < float(threshold):
+        # compute inline anomaly first (needed for both filters)
+        status_tmp = _status_from_util(peak_ifutil, warn_thr, crit_thr)
+        anomaly_tmp, anomaly_count_tmp, worst_sev_tmp = _anomaly_inline(host_key, nic)
+        # threshold filter: Garuda – saturation is %ifutil >= thr (kernel util); bandwidth util vs 1Gbps is synthetic fallback only
+        # Only apply threshold to saturation metrics; error/drop anomalies are not percent – they pass via fail filter or full list
+        keep = False
+        if threshold is None:
+            keep = True
+        else:
+            thr = float(threshold)
+            if peak_ifutil is not None and peak_ifutil >= thr:
+                keep = True
+            elif status_tmp in ("WARNING", "CRITICAL"):
+                keep = True
+            else:
+                for a in anom_by_key.get((host_key, nic), []):
+                    try:
+                        # for saturation anomalies respect threshold; for error/drop with peak >= thr also keep (covers >80 highlighted)
+                        if a.get("type") in ("Interface Saturation", "Bandwidth Saturation") and float(a.get("peak", 0)) >= thr:
+                            keep = True
+                        elif a.get("type") in ("Packet Drops", "Error Spike") and float(a.get("peak", 0)) >= thr:
+                            keep = True
+                    except Exception:
+                        pass
+            if not keep:
+                continue
+        # fail filter: only critical/warning NICs (Garuda severity warning/critical)
+        if fail_only and worst_sev_tmp not in ("warning", "critical") and status_tmp not in ("WARNING", "CRITICAL"):
             continue
         # pps peaks
         rx_pps_peak = float(udf["rxpck/s"].max()) if "rxpck/s" in udf.columns and not udf["rxpck/s"].dropna().empty else None
@@ -332,6 +412,7 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
                     peak_time = pt.strftime("%Y-%m-%d %H:%M:%S") if hasattr(pt, "strftime") else str(pt)
         except Exception:
             peak_time = ""
+        lldp = lldp_map.get((host_key, nic)) or lldp_map.get((host_key, nic.lower())) or ""
         row = {
             "host": host_key,
             "nic": nic,
@@ -355,6 +436,7 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
             "anomaly_count": anomaly_count,
             "anomaly_sev": worst_sev,
             "host_file": host_files_used.get(host_key, ""),
+            "lldp": lldp,
         }
         # also keep legacy util columns for json
         if util_src:
@@ -376,9 +458,9 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
         warnings.append(f"showing {lim}/{len(all_rows)} rows – use --limit to see more (summary is 1 row/NIC, use --host 10.35.140.65 to narrow)")
         all_rows = all_rows[:lim]
 
-    base_cols = ["host","nic","time_range","peak_time","%ifutil_peak","%ifutil_avg","pps_peak","rxpps_peak","txpps_peak","rxkB_peak","txkB_peak","anomaly","anomaly_count","intervals","status","health","start","end"]
-    # compact table: NIC, host, time_range/peak_time, %util, peak packet/sec + anomaly (Garuda)
-    cols = base_cols
+    base_cols = ["host","nic","time_range","peak_time","%ifutil_peak","%ifutil_avg","pps_peak","rxpps_peak","txpps_peak","rxkB_peak","txkB_peak","anomaly","anomaly_count","intervals","status","health","start","end","lldp"]
+    # when filtering to failures, show LLDP neighbor inline; otherwise hide empty lldp to keep table compact
+    cols = base_cols if fail_only else [c for c in base_cols if c != "lldp"]
 
     # For table mode, render table + anomalies footer; for json, rows already have anomaly inline + anomalies list
     def _make_text_fn(cols_, anomalies_, warnings_, warn_thr_, crit_thr_):
@@ -689,6 +771,7 @@ def _resolve_dump(ctx, a):
     arg("--iface", dest="iface_filter", metavar="IFACE", help="filter to one interface (eth0, br0, tap, etc.)"),
     arg("--speed", dest="speed", metavar="SPEED", help="link speed for util%% (1 Gbps, 10 Gbps, 25 Gbps, 40 Gbps, 100 Gbps; default 1 Gbps)"),
     arg("--threshold", dest="threshold", type=float, metavar="PCT", help="only show where %%ifutil or bandwidth util >= PCT (Garuda warn 80, crit 90; e.g. --threshold 80)"),
+    arg("--fail", dest="fail_only_arg", action="store_true", help="only show critical/warning (failed) links – adds LLDP neighbor column"),
     arg("--anomalies-only", dest="anomalies_only", action="store_true", help="only show anomaly rows"),
     arg("--detail", dest="detail", action="store_true", help="per-interval detail (time, %%ifutil, pps) instead of per-NIC summary; use with --host for 100s hosts"),
     arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="dump dir containing ahv_gateway/.../files/var/log/sa (default auto-discover /home/nutanix/pc_dump_mini)"),
@@ -727,13 +810,30 @@ def saturation(ctx, a):
     if limit > 5000:
         limit = 5000
 
+    # --fail can come as leaf --fail, bare 'fail' word, or global --fail
+    fail_only = bool(getattr(a, "fail_only_arg", False) or getattr(a, "fail", False) or getattr(a, "fail_only", False))
+    if not fail_only and ctx and hasattr(ctx, "opts"):
+        try:
+            if getattr(ctx.opts, "fail", False):
+                fail_only = True
+        except Exception:
+            pass
+    # also handle positional 'fail' (forest may pass window='fail')
+    for attr in ("window","since","window_arg","from_","range"):
+        v = getattr(a, attr, None)
+        if isinstance(v, str) and v.strip().lower() in ("fail","failed","fails"):
+            fail_only = True
+            if attr == "window":
+                window_secs = None
+            break
     if getattr(a, "anomalies_only", False):
         if not _has_deps():
             out = _build_no_deps_rows(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit)
             out.update({"empty": "no anomalies (install pandas for full detection)", "record": False, "inline_regs": False})
             return out
-        out = _build_summary_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None))
+        out = _build_summary_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None), fail_only=fail_only)
         anomalies = out.get("anomalies") or []
+        # fail filter on anomalies already applied inside _build_summary_pandas
         cols = ["host","type","severity","iface","metric","peak","start","end","duration_min","desc"]
         return {"names": cols, "rows": anomalies[:limit], "sql": "-- anomalies only (Garuda warn 80 crit 90)", "warnings": out.get("warnings",[]), "mode":"both", "empty": "no anomalies in window", "record": False, "inline_regs": False}
 
@@ -743,7 +843,7 @@ def saturation(ctx, a):
     try:
         if getattr(a, "detail", False):
             return _build_rows_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None))
-        return _build_summary_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None))
+        return _build_summary_pandas(dump_dir, window_secs, getattr(a,"host_filter",None), getattr(a,"iface_filter",None), limit, getattr(a,"speed",None) or "1 Gbps", getattr(a,"threshold",None), fail_only=fail_only)
     except Exception as e:
         import traceback
         return {"names": ["error"], "rows": [{"error": str(e), "trace": traceback.format_exc()[:1000]}], "sql": "-- saturation error", "warnings": [], "mode":"both", "empty": "error", "record": False, "inline_regs": False}
