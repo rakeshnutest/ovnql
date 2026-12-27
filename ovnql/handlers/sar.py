@@ -1,4 +1,3 @@
-import argparse
 """show link saturation – SAR ifutil + link-health from AHV+PC.
 
 Sources:
