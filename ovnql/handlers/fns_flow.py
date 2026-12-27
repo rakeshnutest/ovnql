@@ -130,6 +130,37 @@ def fns_flow(ctx, a):
     except Exception:
         ip_to_ports=defaultdict(list)
         port_labels={}
+    # internal subnets from router ports (connected routes) – to detect stale private IPs
+    try:
+        internal_nets=[]
+        for rname, rdata in n.routers.items():
+            for pr in rdata.get("port_rows", []) or []:
+                for net_str in pr.get("networks", []) or []:
+                    net_obj = paths.net(net_str)
+                    if net_obj:
+                        internal_nets.append(net_obj)
+    except Exception:
+        internal_nets=[]
+    def _is_stale(ip_str: str) -> bool:
+        if not ip_str or ip_str.strip() == "*" or ip_str.strip() == "":
+            return False
+        if ip_str in ip_to_ports:
+            return False
+        try:
+            ip = paths.addr(ip_str)
+            if ip is None or ip.is_loopback or ip.is_link_local or ip.is_multicast:
+                return False
+            # if IP belongs to any internal subnet, missing = stale
+            for net_obj in internal_nets:
+                if paths.inside(ip, net_obj):
+                    return True
+            # fallback: RFC1918 private missing is likely stale (covers demo where OVN lacks 192.168.2.0/28)
+            # public external missing is expected (internet), not stale
+            if ip.is_private:
+                return True
+            return False
+        except Exception:
+            return False
     rows=[]
     n_seen=0
     cache={}
@@ -214,14 +245,28 @@ def fns_flow(ctx, a):
         dport=str(f.get("dst_port") or "")
         dup_cnt = int(f.get("_dup_count") or 1)
         verdict, acl, acl_txt = _acl_verdict_for_flow(src_ip, dst_ip, proto, dport)
-        # expected ALLOW for both discovered and undiscovered – mismatch when ACL says DROP/REJECT/UNKNOWN
-        # undiscovered detail keeps discovered flag so operator can tell them apart
-        passed = verdict in ("ALLOW","ALLOW-RELATED","ALLOW-STATELESS","ALLOW_RELATED")
-        status = "PASS" if passed else "MISMATCH"
-        if discovered:
-            detail = (f"ACL {verdict} matches discovered [{acl_txt}]" if passed else acl_txt)
+        # stale-IP check: if IP should be in OVN (internal subnet / RFC1918) but not in ports → WARNING not MISMATCH
+        src_stale = _is_stale(src_ip)
+        dst_stale = _is_stale(dst_ip)
+        if src_stale or dst_stale:
+            stale_ip = src_ip if src_stale else dst_ip
+            if src_stale and dst_stale:
+                stale_ip = f"{src_ip},{dst_ip}"
+            status = "WARNING"
+            detail = f"port missing for IP '{stale_ip}' – stale flow (VM deleted/IP changed) [{acl_txt}]"
+            if discovered:
+                detail = f"stale {detail}"
+            else:
+                detail = f"stale undiscovered {detail}"
         else:
-            detail = (f"ACL {verdict} undiscovered [{acl_txt}]" if passed else f"undiscovered {acl_txt}")
+            # expected ALLOW for both discovered and undiscovered – mismatch when ACL says DROP/REJECT/UNKNOWN
+            # undiscovered detail keeps discovered flag so operator can tell them apart
+            passed = verdict in ("ALLOW","ALLOW-RELATED","ALLOW-STATELESS","ALLOW_RELATED")
+            status = "PASS" if passed else "MISMATCH"
+            if discovered:
+                detail = (f"ACL {verdict} matches discovered [{acl_txt}]" if passed else acl_txt)
+            else:
+                detail = (f"ACL {verdict} undiscovered [{acl_txt}]" if passed else f"undiscovered {acl_txt}")
         if fail_only and status != "MISMATCH":
             continue
         rows.append({
@@ -254,11 +299,16 @@ def fns_flow(ctx, a):
         if col in ("dup_count","src_ip","dst_ip","proto","dport","status","acl_verdict","discovered"):
             rows.sort(key=lambda r: (r.get(col) is None, r.get(col)), reverse=rev)
         elif col == "mismatch_first":
-            rows.sort(key=lambda r: (0 if r["status"]=="MISMATCH" else 1, -r.get("dup_count",1), r["src_ip"], r["dst_ip"]))
+            def _rank2(s):
+                return 0 if s=="MISMATCH" else 1 if s=="WARNING" else 2
+            rows.sort(key=lambda r: (_rank2(r["status"]), -r.get("dup_count",1), r["src_ip"], r["dst_ip"]))
         else:
             raise OvnqlError(f"unknown --sort {col!r}; use dup_count, src_ip, dst_ip, proto, dport, status, acl_verdict, dup_count:desc, etc.")
     else:
-        rows.sort(key=lambda r: (0 if r["status"]=="MISMATCH" else 1, -r.get("dup_count",1), r["src_ip"], r["dst_ip"]))
+        # order: MISMATCH > WARNING > PASS, then dup_count desc
+        def _status_rank(s):
+            return 0 if s=="MISMATCH" else 1 if s=="WARNING" else 2
+        rows.sort(key=lambda r: (_status_rank(r["status"]), -r.get("dup_count",1), r["src_ip"], r["dst_ip"]))
     # pagination – slice after dedupe+verify+sort so large windows stay bounded (OOM-safe)
     try:
         from ..idf.cadmus import paginate_sorted
@@ -273,6 +323,9 @@ def fns_flow(ctx, a):
     if window_secs: hint+=f" window {window_secs}s (default last 1h, deduped on 5-tuple ignoring src port)"
     empty=f"no cadmus flows{hint} – IDF network_flow_info (live or snapshot cadmus_117.json.gz)"
     if not rows:
+        if fail_only:
+            # no MISMATCH – but there may have been WARNINGs filtered out; show friendly empty
+            empty = f"no MISMATCH flows{hint} – all vs ACL PASS (warnings filtered, use without --fail to see WARNINGs)"
         return rows_query(spec, [], columns=cols, empty=empty)
     total_raw = sum(r.get("dup_count",1) for r in rows)
     # text report with OOM banner + dedupe + pagination note
@@ -284,7 +337,12 @@ def fns_flow(ctx, a):
         if getattr(a, "undiscovered_only", False): mode="undiscovered-only"
         out=[f"verify fns flow{hint} – {len(rows)} distinct flows ({total_raw} raw, limit {limit}, chunk {CHUNK}) deduped on (src_ip,dst_ip,proto,dport,rule) ignoring src port; {mode}; page {meta['page']}/{meta['pages']} size {meta['page_size']}"]
         mism=sum(1 for r in rows if r["status"]=="MISMATCH")
-        out.append(f"MISMATCH {mism}/{len(rows)}" + (" – all vs ACL PASS" if mism==0 and len(rows) else "") + (f" – showing {len(data)} rows this page" if len(data)!=len(rows) else ""))
+        warn=sum(1 for r in rows if r["status"]=="WARNING")
+        # WARNING = stale port missing – not counted as MISMATCH
+        if warn:
+            out.append(f"MISMATCH {mism}/{len(rows)} WARNING {warn}/{len(rows)}" + (" – all vs ACL PASS" if mism==0 and len(rows) else "") + (f" – showing {len(data)} rows this page" if len(data)!=len(rows) else ""))
+        else:
+            out.append(f"MISMATCH {mism}/{len(rows)}" + (" – all vs ACL PASS" if mism==0 and len(rows) else "") + (f" – showing {len(data)} rows this page" if len(data)!=len(rows) else ""))
         # data is already the paginated slice when called via rows_query text
         for r in data[:20]:
             dup = f" x{r['dup_count']}" if r.get("dup_count",1)>1 else ""

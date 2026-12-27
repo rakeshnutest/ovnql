@@ -95,6 +95,15 @@ class Shell:
             # detect xargs in pipe chain – needs special handling
             from .pipes import _is_xargs_stage as _is_xargs
             has_xargs = any(_is_xargs(p) for p in pipes)
+            # quick pager-stage check for terminal pipes like `| more` / `| less`
+            _pager_stages = {"more", "less", "pager", "page", "pg", "most"}
+            def _is_pager_stage(s):
+                try:
+                    from .cli import split as _split
+                    toks = _split(s)
+                    return bool(toks) and toks[0] in _pager_stages
+                except Exception:
+                    return False
             if any((opts.nb, opts.sb, opts.nb_dump, opts.sb_dump, opts.ic, opts.demo, opts.snapshot)):
                 raise OvnqlError("connection flags only work when starting ovnql")
             opts.format = opts.format or self.format
@@ -137,7 +146,17 @@ class Shell:
                                 out = "\n\n".join(collected)
                             else:
                                 out = _apply_pipe(out, st)
-                        if out:
+                                if out == "__ovnql_paged__":
+                                    return True
+                        if out and out != "__ovnql_paged__":
+                            # auto-pager for filtered output even when user didn't type `| less`
+                            try:
+                                from .pager import should_page as _sp2, page as _pg2, get_pager as _gp2
+                                if getattr(opts, "pager", None) or (not getattr(opts, "no_pager", False) and _sp2(out, opts)):
+                                    if _pg2(out, _gp2(None)):
+                                        return True
+                            except Exception:
+                                pass
                             print(out)
                     else:
                         buf = []
@@ -145,7 +164,16 @@ class Shell:
                         out = "\n".join(buf)
                         for st in pipes:
                             out = _apply_pipe(out, st)
-                        if out:
+                            if out == "__ovnql_paged__":
+                                return True
+                        if out and out != "__ovnql_paged__":
+                            try:
+                                from .pager import should_page as _sp3, page as _pg3, get_pager as _gp3
+                                if getattr(opts, "pager", None) or (not getattr(opts, "no_pager", False) and _sp3(out, opts)):
+                                    if _pg3(out, _gp3(None)):
+                                        return True
+                            except Exception:
+                                pass
                             print(out)
                 else:
                     execute(rest, opts, self.engine)

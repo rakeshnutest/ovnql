@@ -87,7 +87,7 @@ Notes:
 
 ### Interactive shell & built-in pipes
 
-Inside the interactive shell (`ovnql[both]>`), you can pipe any command through built-in Unix-style filters (`grep` with `-i/-v/-E/-F/-w/-c/-n/-A/-B/-C/-e`, `include`, `exclude`, `head`, `tail`, `wc`, `count`, `sort`):
+Inside the interactive shell (`ovnql[both]>`), you can pipe any command through built-in Unix-style filters (`grep` with `-i/-v/-E/-F/-w/-c/-n/-A/-B/-C/-e`, `include`, `exclude`, `head`, `tail`, `wc`, `count`, `sort`, `more`, `less`, `pager`):
 
 ```bash
 ovnql --demo
@@ -96,6 +96,9 @@ ovnql[both]> show ports | grep -i hv1
 ovnql[both]> show ports | grep -C 3 10.0.2.21
 ovnql[both]> show acl --sw db | grep -i drop | head 10
 ovnql[both]> show routes lr1 | wc
+ovnql[both]> show port_set | more            # page long output (also `| less` or `| pager`)
+ovnql[both]> show port_set --pager           # same, via flag (respects $PAGER, --no-pager to disable)
+ovnql[both]> show port_set | grep FAIL | less
 ovnql[both]> mode sb            # switch to SB-only
 ovnql[both]> format json        # switch output to JSON
 ```

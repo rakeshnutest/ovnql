@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from .engine import OvnqlError
+from .pager import get_pager as _get_pager, page as _page
 
 
 def _split_pipes(line: str) -> list[str]:
@@ -231,11 +232,35 @@ def _apply_pipe(text: str, stage: str) -> str:
                 raise OvnqlError(f"tee: {p}: {e}") from e
         return text
 
+    if cmd in ("more", "less", "pager", "page", "pg", "most"):
+        # pager stage – e.g. `show port_set | more` or `| less -R`
+        # paging only makes sense on a tty; otherwise just pass through
+        pager_cmd = cmd if cmd in ("more", "less") else None
+        if args:
+            # allow flags like `| less -S` or `| more -n 20`
+            pager_cmd = (pager_cmd + " " + " ".join(args)) if pager_cmd else " ".join([cmd] + args)
+            # normalise pager names to resolved command
+            if cmd in ("pager", "page", "pg", "most"):
+                pager_cmd = _get_pager(pager_cmd) or pager_cmd
+        else:
+            pager_cmd = _get_pager(pager_cmd) if pager_cmd else _get_pager(None)
+        # try to page; if pager unavailable or stdout not a tty, just return text unchanged
+        try:
+            import sys
+            if sys.stdout.isatty():
+                if _page(text, pager_cmd):
+                    # paged – suppress duplicate print by returning sentinel
+                    # caller checks for __paged__ marker; for pure pipes return "" to avoid double print
+                    return "__ovnql_paged__"
+        except Exception:
+            pass
+        return text
+
     if cmd == "xargs":
         # xargs needs engine – caller must handle via _is_xargs_stage; raise friendly hint if reached here
         raise OvnqlError("xargs requires engine context – use cli/shell pipe loop (handled internally)")
 
-    raise OvnqlError(f"unsupported pipe filter {cmd!r}; supported: grep, include, exclude, head, tail, wc, count, sort, tee, xargs")
+    raise OvnqlError(f"unsupported pipe filter {cmd!r}; supported: grep, include, exclude, head, tail, wc, count, sort, tee, xargs, more, less, pager")
 
 
 def _is_xargs_stage(stage: str) -> bool:

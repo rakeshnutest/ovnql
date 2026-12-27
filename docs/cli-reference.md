@@ -165,9 +165,11 @@ ovnql [connection] <command> [--format json|table|csv|ndjson] [--json]
 | `--full` | Full UUIDs (not 8-char) | `show vpc --full` |
 | `--raw` | OVN raw match exprs | `show acl --raw` |
 | `--prompt` | Hash/copy-paste hints | `verify web1 db1 --prompt` |
+| `--pager` | Page long output (`$PAGER`/`less`/`more`) | `show port_set --pager` or `show port_set \| more` |
+| `--no-pager` | Disable auto-pager | `show port_set --no-pager` |
 | `--show-sql` | Print SQL, don't run | `show vpc --show-sql` |
 
-Pipes also work in shell: `| grep/-i/-v/-E/-w/-n/-c/-A/-B/-C | head | tail | wc | sort | include | exclude`.
+Pipes also work in shell: `| grep/-i/-v/-E/-w/-n/-c/-A/-B/-C | head | tail | wc | sort | include | exclude | more | less | pager` (and `ovnql show port_set --pager` / `--no-pager`, respects `$PAGER`).
 
 Examples:
 ```bash

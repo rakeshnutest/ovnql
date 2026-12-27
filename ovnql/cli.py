@@ -54,6 +54,8 @@ def shared():
     o.add_argument("--show-sql", action="store_true", help="print the SQL behind the command instead of running it")
     o.add_argument("--prompt", action="store_true", help="show hash function / copy-paste hash snippets (show/verify port_set, verify, trace)")
     o.add_argument("--fail", action="store_true", help="only show failed items (show port_set/verify port_set)")
+    o.add_argument("--pager", action="store_true", help="page long output through $PAGER (less/more); same as piping to `| less`")
+    o.add_argument("--no-pager", dest="no_pager", action="store_true", help="disable pager even for long output")
     o.add_argument("-h", "--help", action="store_true")
     # IDF enrichment – auto on PC when probe/idfcli present, explicit opt-in/out available
     o.add_argument("--with-idf", dest="with_idf", action="store_true", help="enable IDF enrichment (VM names, DHCP IPs, VPC categories)")
@@ -1430,6 +1432,25 @@ def execute(words, opts, engine, out=print):
     if fmt == "table" and r["rows"] and not opts.fields and not r.get("inline_regs"):
         text += register_notes(r["rows"], opts.full)
     if text:
+        # pager: only when caller is real terminal output (out is print), not when collecting into buffer for pipes
+        if out is print:
+            # JSON/CSV should not auto-page; only table text benefits – but honour explicit --pager even for JSON
+            is_json = fmt in ("json", "ndjson", "csv")
+            try:
+                from .pager import should_page, page as _page_fn, get_pager
+                pager_opt = getattr(opts, "pager", None)
+                no_pager = getattr(opts, "no_pager", False)
+                force = bool(pager_opt) and not no_pager
+                auto = should_page(text, opts) if not is_json else force
+                if force or auto:
+                    cmd = get_pager(None)
+                    if _page_fn(text, cmd):
+                        # paged – warnings still to stderr
+                        for w in r.get("warnings") or []:
+                            print("note: " + w, file=sys.stderr)
+                        return
+            except Exception:
+                pass
         out(text)
     for w in r.get("warnings") or []:
         print("note: " + w, file=sys.stderr)
@@ -1567,7 +1588,24 @@ def main(argv=None):
                         out = "\n\n".join(collected)
                     else:
                         out = _pipe_apply(out, st)
-                if out:
+                        if out == "__ovnql_paged__":
+                            for w in getattr(engine, "warnings", []) or []:
+                                print("note: " + w, file=sys.stderr)
+                            return 0
+                if out and out != "__ovnql_paged__":
+                    # honour explicit --pager / auto-pager even after pipe filters (unless already paged)
+                    try:
+                        from .pager import should_page as _sp, page as _pg, get_pager as _gp
+                        pager_opt = getattr(opts, "pager", None)
+                        no_pager = getattr(opts, "no_pager", False)
+                        if pager_opt or (not no_pager and _sp(out, opts)):
+                            cmd = _gp(None)
+                            if _pg(out, cmd):
+                                for w in getattr(engine, "warnings", []) or []:
+                                    print("note: " + w, file=sys.stderr)
+                                return 0
+                    except Exception:
+                        pass
                     print(out)
                 for w in getattr(engine, "warnings", []) or []:
                     print("note: " + w, file=sys.stderr)
