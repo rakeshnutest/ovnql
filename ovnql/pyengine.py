@@ -265,7 +265,7 @@ def run_pure(path, args, opts, engine):
                 except: pass
             else:
                 engine._py_opts = old_opts
-    elif p == ("verify",) or p == ("verify", ""):
+    elif p == ("verify", "acl"):
         res = _run_verify(engine, args)
     elif p == ("show", "path"):
         if not hasattr(args, "one_way") or args.one_way is None:

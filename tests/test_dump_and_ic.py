@@ -406,13 +406,13 @@ class TestDumpAndIC(unittest.TestCase):
         self.assertEqual([r["switch"] for r in json.loads(out)], ["web"])
 
         # ACL verification between 2 ports (summary + specific proto/port)
-        rc, out = _run_cli("--demo", "--json", "verify", "web1", "db1")
+        rc, out = _run_cli("--demo", "--json", "verify", "acl", "web1", "db1")
         self.assertEqual(rc, 0)
         rows = json.loads(out)
         self.assertTrue(any(r["proto"] == "tcp" and r["port_number"] == "5432" and r["allowed"] for r in rows))
         self.assertTrue(any(r["proto"] == "tcp" and not r["allowed"] for r in rows))
 
-        rc, out = _run_cli("--demo", "verify", "--from", "web1", "--to", "db1", "--proto", "tcp", "--dport", "5432")
+        rc, out = _run_cli("--demo", "verify", "acl", "--from", "web1", "--to", "db1", "--proto", "tcp", "--dport", "5432")
         self.assertEqual(rc, 0)
         self.assertIn("VERDICT [IPv4]: ALLOWED", out)
         self.assertIn("VERDICT [IPv6]: ALLOWED", out)
@@ -424,7 +424,7 @@ class TestDumpAndIC(unittest.TestCase):
         self.assertIn("metadata=0x2", out)
         self.assertIn("ovs-ofctl dump-flows br-int cookie=", out)
 
-        rc, out = _run_cli("--demo", "check", "web1", "db1", "--proto", "tcp", "--dport", "22")
+        rc, out = _run_cli("--demo", "check", "acl", "web1", "db1", "--proto", "tcp", "--dport", "22")
         self.assertEqual(rc, 0)
         self.assertIn("VERDICT [IPv4]: DENIED", out)
         self.assertIn("VERDICT [IPv6]: DENIED", out)
@@ -462,7 +462,7 @@ class TestDumpAndIC(unittest.TestCase):
         self.assertIn("ARP/ND:", out)
         self.assertIn("External / physical network ingress", out)
 
-        rc, out = _run_cli("--demo", "verify", "8.8.8.8", "db1", "--proto", "tcp", "--dport", "5432")
+        rc, out = _run_cli("--demo", "verify", "acl", "8.8.8.8", "db1", "--proto", "tcp", "--dport", "5432")
         self.assertEqual(rc, 0)
         self.assertIn("[incoming: 8.8.8.8 (8.8.8.8) -> db1 (10.0.2.21), tcp/5432]", out)
         self.assertIn("[outgoing: db1 (10.0.2.21) -> 8.8.8.8 (8.8.8.8), tcp/5432]", out)
@@ -511,7 +511,7 @@ class TestDumpAndIC(unittest.TestCase):
             self.assertIn("0x7f97312f", out)
             self.assertIn("```mermaid", out)
 
-            rc, out = _run_cli("--demo", "verify", "web1", "db1", "--proto", "tcp", "--dport", "5432", "--one-way")
+            rc, out = _run_cli("--demo", "verify", "acl", "web1", "db1", "--proto", "tcp", "--dport", "5432", "--one-way")
             self.assertEqual(rc, 0)
             self.assertIn("VERDICT [IPv4]: ALLOWED", out)
             self.assertIn("0x7f97312f", out)

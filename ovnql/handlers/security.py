@@ -405,12 +405,13 @@ def verify(ctx, a):
     src_arg = a.src or a.src_pos
     dst_arg = a.dst or a.dst_pos
     if not src_arg or not dst_arg:
-        raise OvnqlError("specify two endpoints: verify acl <SRC> <DST>  or  verify <SRC> <DST>  [--proto tcp --dport 443]  [--from <SRC> --to <DST>]  [both | one-way]\n"
+        raise OvnqlError("specify two endpoints: verify acl <SRC> <DST> [--proto tcp --dport 443] [--from <SRC> --to <DST>] [both | one-way]\n"
                          "  SRC/DST: LSP name, VM hostname, IP, UUID or 8-char prefix (positional, no --)\n"
                          "  --from/--to: value-taking, -- required (flagged form of SRC/DST)\n"
                          "  --proto tcp|udp|sctp|icmp|icmp4|icmp6: value-taking, -- required\n"
                          "  --dport/--port-number N|A-B, --sport/--from-port N|A-B: value-taking, -- required\n"
-                         "  both / one-way: flag-only, no -- needed (also --both/--one-way accepted)")
+                         "  both / one-way: flag-only, no -- needed (also --both/--one-way accepted)\n"
+                         "  note: `verify <SRC> <DST>` without `acl` is not valid — use `verify acl <SRC> <DST>`")
     n = load_net(ctx.engine, paths.WALK_TABLES)
     src_port, src_ips = _resolve_port(n, src_arg, allow_ip=True)
     dst_port, dst_ips = _resolve_port(n, dst_arg, allow_ip=True)

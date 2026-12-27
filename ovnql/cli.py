@@ -1715,7 +1715,7 @@ def usage(words=(), ic=False):
         fn = leaf.load(leaf.ic) if ic and leaf.ic and leaf.ic != "same" else leaf.load()
         return leaf_parser(path, leaf, fn).format_help() + "\nShared flags: run `ovnql --help`."
     out = [f"ovnql {__version__}: read-only SQL and show commands over live OVN or dump files", "",
-           "usage: ovnql [flags]                 interactive shell", "       ovnql show <noun> [flags]", "       ovnql verify <from> <to> [flags]", "       ovnql verify port_set <port|uuid>  verify port is member of expected port-sets and show combination (policy/rule/component) that generated each", "       ovnql trace <from> <to> [flags]", "       ovnql sql \"SELECT ...\" [flags]",
+           "usage: ovnql [flags]                 interactive shell", "       ovnql show <noun> [flags]", "       ovnql verify acl <from> <to> [flags]", "       ovnql verify port_set <port|uuid>  verify port is member of expected port-sets and show combination (policy/rule/component) that generated each", "       ovnql trace <from> <to> [flags]", "       ovnql sql \"SELECT ...\" [flags]",
            "       ovnql mcp                     MCP server on stdio", "       ovnql snapshot FILE           save NB+SB for offline use", "       ovnql handlers                print the handler forest", ""]
     items = [(p, l) for p, l in forest.leaves() if (l.ic if ic else p not in (("show", "az"), ("show", "gateways")))]
     out += [f"  {' '.join(p):24} {l.help}" for p, l in items]

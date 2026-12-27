@@ -73,7 +73,7 @@
 git clone https://github.com/<org>/ovnql.git
 cd ovnql
 python3 -m ovnql --demo show vpc      # no OVN needed, proves it works
-python3 -m ovnql --demo verify web1 db1
+python3 -m ovnql --demo verify acl web1 db1
 ```
 
 No pip. Python 3.10+ only. Air-gapped:
@@ -126,7 +126,7 @@ ovsdb-client dump unix:/var/run/ovn/ovnsb_db.sock | gzip > sb.dump.gz
 ovsdb-client dump tcp:<host>:6641 OVN_Northbound | gzip > nb.dump.gz
 # then anywhere:
 ovnql --nb-dump nb.dump.gz --sb-dump sb.dump.gz show vpc
-ovnql --nb-dump nb.dump.gz verify web1 db1
+ovnql --nb-dump nb.dump.gz verify acl web1 db1
 ```
 
 One-side is fine: `ovnql --nb-dump nb.dump.gz show acl` (mode `nb`), `ovnql --sb-dump sb.dump.gz show chassis` (mode `sb`).
@@ -164,7 +164,7 @@ ovnql [connection] <command> [--format json|table|csv|ndjson] [--json]
 | `--wide` | All columns | `show port web1 --wide` |
 | `--full` | Full UUIDs (not 8-char) | `show vpc --full` |
 | `--raw` | OVN raw match exprs | `show acl --raw` |
-| `--prompt` | Hash/copy-paste hints | `verify web1 db1 --prompt` |
+| `--prompt` | Hash/copy-paste hints | `verify acl web1 db1 --prompt` |
 | `--ahv-dump DIR` | AHV GW dump dir for tap/ofport in `trace`/`show host-ovs` and SAR `show link saturation` (also `$OVNQL_AHV_DUMP`/`$OVNQL_SAR_DUMP`) | `ovnql --ahv-dump /home/nutanix/pc_dump_mini trace web1 db1` |
 | `--pager` | Page long output (`$PAGER`/`less`/`more`) | `show port_set --pager` or `show port_set \| more` |
 | `--no-pager` | Disable auto-pager | `show port_set --no-pager` |
@@ -189,7 +189,7 @@ ovnql --demo
 ovnql[both]> show vpc
 ovnql[both]> show ports | grep hv1
 ovnql[both]> show acl --sw db | grep -i drop | head 20
-ovnql[both]> verify web1 db1 --proto tcp --dport 5432
+ovnql[both]> verify acl web1 db1 --proto tcp --dport 5432
 ovnql[both]> trace web1 db1 --proto tcp --dport 443
 ovnql[both]> mode sb
 ovnql[both]> format json
@@ -386,11 +386,11 @@ Short aliases: `show ag/sg/eg/cat`, `show groups→service_groups`, `sh→show`.
 ### 1. Two-port verify (any endpoint type)
 
 ```bash
-ovnql --demo verify web1 db1
-ovnql --demo verify web1 db1 --proto tcp --dport 5432 --one-way
-ovnql --demo verify 10.0.1.11 10.0.2.21 --proto tcp --dport 22
-ovnql --demo verify 8.8.8.8 db1 --proto tcp --dport 443   # external ↔ VM
-ovnql --demo verify web1 db1 --proto udp --dport 53
+ovnql --demo verify acl web1 db1
+ovnql --demo verify acl web1 db1 --proto tcp --dport 5432 --one-way
+ovnql --demo verify acl 10.0.1.11 10.0.2.21 --proto tcp --dport 22
+ovnql --demo verify acl 8.8.8.8 db1 --proto tcp --dport 443   # external ↔ VM
+ovnql --demo verify acl web1 db1 --proto udp --dport 53
 ```
 
 Outputs both IPv4+IPv6 and both directions by default, with per-direction `ALLOW/DROP/REJECT`, host/VNI/metadata, rule, cookies, `ovs-ofctl`, and Mermaid diagram.
@@ -502,7 +502,7 @@ ovsdb-client dump unix:/var/run/ovn/ovnsb_db.sock | gzip > sb.dump.gz
 
 # 2. Use anywhere, no OVN needed
 ovnql --nb-dump nb.dump.gz --sb-dump sb.dump.gz show vpc
-ovnql --nb-dump nb.dump.gz --sb-dump sb.dump.gz verify web1 db1 --proto tcp --dport 5432
+ovnql --nb-dump nb.dump.gz --sb-dump sb.dump.gz verify acl web1 db1 --proto tcp --dport 5432
 ovnql --nb-dump nb.dump.gz --sb-dump sb.dump.gz verify fns flow --window 30d
 ovnql --nb-dump nb.dump.gz --sb-dump sb.dump.gz trace web1 db1 --proto tcp --dport 80
 
@@ -526,7 +526,7 @@ Snapshot with IDF: `ovnql --nb tcp:host:6641 snapshot --with-idf out.json.gz` �
 ```bash
 ovnql --demo show find 10.0.1.11
 ovnql --demo show port web1
-ovnql --demo verify web1 db1
+ovnql --demo verify acl web1 db1
 ovnql --demo trace web1 db1 --proto tcp --dport 5432
 ```
 
@@ -534,7 +534,7 @@ ovnql --demo trace web1 db1 --proto tcp --dport 5432
 
 ```bash
 ovnql --demo show acl --sw web --from-ip 10.0.1.0/24 --port-number 5432 --proto tcp
-ovnql --demo verify web1 db1 --proto tcp --dport 5432 --prompt
+ovnql --demo verify acl web1 db1 --proto tcp --dport 5432 --prompt
 ovnql --demo sql "SELECT * FROM ovn_views.acls WHERE switch='web' AND action='drop'"
 ```
 

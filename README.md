@@ -141,9 +141,9 @@ IPs can be an address, a subnet or a range (`10.0.1.10-10.0.1.20`), in IPv4 or I
 | Question | Command |
 |---|---|
 | Which ACLs cover this traffic? | `show acl --sw web --from-ip 10.0.77.0/24 --port-number 8005 --proto tcp` |
-| What is allowed / denied between two endpoints? | `verify web1 db1` (IPv4 & IPv6, both outgoing & incoming by default; `--one-way` for single direction) |
-| Is a specific protocol/port allowed? | `verify web1 db1 --proto tcp --dport 5432` (host, VNI/metadata, reg14/reg15, labels, cookies, `ovs-ofctl`, Mermaid) |
-| External IP ↔ VM ACL check | `verify 8.8.8.8 db1 --proto tcp --dport 5432` (checks both `out -> in` and `in -> out`) |
+| What is allowed / denied between two endpoints? | `verify acl web1 db1` (IPv4 & IPv6, both outgoing & incoming by default; `--one-way` for single direction) |
+| Is a specific protocol/port allowed? | `verify acl web1 db1 --proto tcp --dport 5432` (host, VNI/metadata, reg14/reg15, labels, cookies, `ovs-ofctl`, Mermaid) |
+| External IP ↔ VM ACL check | `verify acl 8.8.8.8 db1 --proto tcp --dport 5432` (checks both `out -> in` and `in -> out`) |
 | Which ports get through? | `show path --from web1 --to db1 --proto tcp --port-number 1-65535` |
 | What is in this subnet or range? | `show find fd00:2::/64` |
 | Same filters elsewhere | `show pbr`, `qos`, `flows`, `sfc path`; `--ip` on `ports`, `lineage`, `nat`, `lb`, `dns` |
@@ -157,13 +157,13 @@ Results include every rule that covers any part of the range, including rules fo
 ### 1. Check what is allowed and denied across all protocols/ports (ICMP, TCP/UDP 1–65535)
 
 ```bash
-ovnql --demo verify web1 db1
+ovnql --demo verify acl web1 db1
 ```
 
 ### 2. Check a specific protocol and port (with host, VNI/metadata, labels, cookies, `ovs-ofctl` & Mermaid)
 
 ```bash
-ovnql --demo verify web1 db1 --proto tcp --dport 5432 --one-way
+ovnql --demo verify acl web1 db1 --proto tcp --dport 5432 --one-way
 ```
 
 Example output:
@@ -190,8 +190,8 @@ Destination Inbound (to-lport): ALLOW-RELATED
 ### 3. Check external IP ↔ VM port (both `out → in` and `in → out`)
 
 ```bash
-ovnql --demo verify 8.8.8.8 db1 --proto tcp --dport 5432
-ovnql --demo verify 10.0.1.11 10.0.2.21 --proto tcp --dport 22   # internal VM IPs auto-resolve to ports
+ovnql --demo verify acl 8.8.8.8 db1 --proto tcp --dport 5432
+ovnql --demo verify acl 10.0.1.11 10.0.2.21 --proto tcp --dport 22   # internal VM IPs auto-resolve to ports
 ```
 
 ## Track traffic & end-to-end `trace` examples
