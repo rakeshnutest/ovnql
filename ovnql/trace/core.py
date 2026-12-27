@@ -226,6 +226,47 @@ def _run_trace(engine, a):
     if not getattr(a, 'one_way', False):
         dir_pairs.append((d2, dst_port, dst_ips, src_port, src_ips))
 
+    # Host OVS tap/ofport from AHV-GW dump (dump-only, no SSH) – mirrors handlers/trace.py
+    _dump_dir = getattr(a, "ahv_dump", None)
+    if not _dump_dir:
+        _opts = getattr(engine, "_py_opts", None)
+        _dump_dir = getattr(_opts, "ahv_dump", None) if _opts else None
+    if not _dump_dir:
+        import os as _os
+        _dump_dir = _os.environ.get("OVNQL_AHV_DUMP") or _os.environ.get("AHV_DUMP")
+    host_ovs_map = None
+    if _dump_dir:
+        try:
+            # Build chassis_hosts from already-loaded Net (no extra SQL needed)
+            chassis_hosts = []
+            for lbl, (enc_type, ip) in (n.encap or {}).items():
+                if ip:
+                    chassis_hosts.append({"chassis": lbl, "hostname": lbl, "host_ip": ip, "tunnel_ip": ip})
+            # enrich hostname from Chassis rows if available
+            for ch in n.data.get(("ovn_sb", "Chassis"), []):
+                try:
+                    from ..paths import _chassis_label as _lbl_fn
+                    lbl2 = _lbl_fn(ch)
+                    for h in chassis_hosts:
+                        if h["chassis"] == lbl2 and ch.get("hostname"):
+                            h["hostname"] = ch["hostname"]
+                except Exception:
+                    pass
+            if chassis_hosts:
+                try:
+                    from ..host_ovs_dump import fetch_from_dump
+                    _dm = fetch_from_dump(chassis_hosts, _dump_dir)
+                    host_ovs_map = {}
+                    for res in _dm.values():
+                        for iface_id, info in (res.get("interfaces") or {}).items():
+                            host_ovs_map[iface_id] = info
+                except Exception:
+                    host_ovs_map = {}
+            else:
+                host_ovs_map = {}
+        except Exception:
+            host_ovs_map = None
+
     reports, flat_rows, missing_notes, cache = [], [], [], {}
 
     def _run_path(direction_label, tkey, sp, sip, dp, dip, ver, gw_override=None, ecmp_index=0, lb_index=0):
@@ -242,6 +283,23 @@ def _run_trace(engine, a):
             if h["device_type"] in ("endpoint", "switch", "router", "sfc", "external"):
                 h["in_iface"] = _iface_details(n, h["device_type"], h.get("in_port"))
                 h["out_iface"] = _iface_details(n, h["device_type"], h.get("out_port"))
+                if host_ovs_map:
+                    for side in ("in_port", "out_port"):
+                        port = h.get(side)
+                        if port and port in host_ovs_map:
+                            info = host_ovs_map[port]
+                            tap = info.get("tap")
+                            ofport = info.get("ofport")
+                            if tap:
+                                h[f"{side}_tap"] = tap
+                                h[f"{side}_ofport"] = ofport
+                                base = h["in_iface"] if side == "in_port" else h["out_iface"]
+                                base = base or port
+                                enriched = f"{base}  tap={tap} ofport={ofport}" if ofport not in (None, -1) else f"{base}  tap={tap}"
+                                if side == "in_port":
+                                    h["in_iface"] = enriched
+                                else:
+                                    h["out_iface"] = enriched
             if h["device_type"] == "switch":
                 h["subnet"] = _switch_subnet(n, h["device"])
                 h["sw_arp_notes"] = _switch_arp_info(n, h["device"], h["in_port"], h["out_port"])
@@ -262,7 +320,7 @@ def _run_trace(engine, a):
             "proto": disp_proto, "dport": dport, "hosts": hosts,
             "conditional": any(h["conditional"] for h in hops),
             "hops": hops,
-            "tcpdump": _tcpdump_plan(hops, sp, dp, disp_proto, dport, sport),
+            "tcpdump": _tcpdump_plan(hops, sp, dp, disp_proto, dport, sport, host_ovs_map=host_ovs_map),
         })
         for h in hops:
             flat_rows.append({

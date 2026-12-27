@@ -1,11 +1,9 @@
-"""Host handlers – AHV hypervisor view + live OVS tap/ofport enrichment.
+"""Host handlers – AHV hypervisor view + OVS tap/ofport from AHV-GW dump.
 
 OVN knows: chassis → tunnel_ip → host_ip, and logical_port (iface-id) → chassis.
-Live AHV knows: Interface.name (tap device) + ofport per iface-id in br-int.
-
-These handlers unite the two: pure-OVN mode always works; with --with-host they
-SSH to each AHV (PC→CVM→AHV 192.168.5.1) and merge ovs-vsctl results so trace
-tcpdump commands show the real `tapXXXX + ofport N` instead of `<vm-iface>`.
+AHV OVSDB (conf.db from flow_pc_dump) knows: Interface.name (tap device) + ofport per iface-id.
+Dump is the only source – no SSH (PC→CVM→AHV is firewalled). Pure-OVN always works;
+with --ahv-dump /home/nutanix/pc_dump_mini ovnql fills real tap/ofport.
 """
 from __future__ import annotations
 
@@ -135,6 +133,48 @@ def _build_host_rows(ctx, a):
         return {"names": ["chassis","error"], "rows": [{"chassis": "error", "error": str(e), "trace": traceback.format_exc()[:800]}], "sql": "-- host error", "warnings": [], "mode": "both", "inline_regs": False, "record": False, "empty": "no chassis", "text": None}
 
 
+def _resolve_ahv_dump(ctx, a=None):
+    # global --ahv-dump, or handler-local, or env var
+    import os
+    cand = getattr(ctx.opts, "ahv_dump", None) if ctx and getattr(ctx, "opts", None) else None
+    if not cand and a is not None:
+        cand = getattr(a, "ahv_dump", None)
+    if not cand:
+        cand = os.environ.get("OVNQL_AHV_DUMP") or os.environ.get("AHV_DUMP")
+    return cand
+
+
+def _fetch_host_ovs_map(ctx, a, chassis_hosts, timeout=6):
+    """Fetch tap/ofport exclusively from AHV-GW dump (flow_pc_dump). No SSH fallback."""
+    live_map: dict = {}
+    diags: list[str] = []
+    dump_dir = _resolve_ahv_dump(ctx, a)
+    # --with-host is now alias for --ahv-dump; no SSH path
+    if not dump_dir:
+        if getattr(a, "with_host", False):
+            diags.append("use --ahv-dump /home/nutanix/pc_dump_mini (AHV-GW mTLS dump); PC→AHV SSH is firewalled and has been removed – dump is the only source for tap/ofport")
+        return live_map, diags
+    if not chassis_hosts:
+        return live_map, diags
+    try:
+        from ..host_ovs_dump import fetch_from_dump
+        dump_map = fetch_from_dump(chassis_hosts, dump_dir)
+        if dump_map:
+            for ch, dm in dump_map.items():
+                live_map[ch] = dm
+                diags.append(f"host {ch} ({dm.get('host_ip')}): tap/ofport from dump {dm.get('source')}")
+            # hosts present in chassis_hosts but missing from dump → explain
+            for h in chassis_hosts:
+                ch = h.get("chassis") or h.get("host_ip")
+                if ch not in live_map:
+                    diags.append(f"host {ch} ({h.get('host_ip')}): not in dump {dump_dir} (expected <dump>/ahv_gateway/<host_ip>/files/etc/openvswitch/conf.db)")
+        else:
+            diags.append(f"ahv-dump {dump_dir}: empty (no conf.db found; expected <dump>/ahv_gateway/<host_ip>/files/etc/openvswitch/conf.db)")
+    except Exception as e:
+        diags.append(f"dump fetch error: {e}")
+    return live_map, diags
+
+
 def _build_host_ovs_rows(ctx, a):
     """Build show host-ovs rows (pure Python). Handles --with-host live fetch."""
     try:
@@ -197,42 +237,32 @@ def _build_host_ovs_rows(ctx, a):
                 "ovs_metadata": n.key.get(switch) if switch else None,
                 "seen_in": "nb+sb" if lsp else "sb-only",
             })
-        live_map = {}
-        live_diags = []
-        if getattr(a, "with_host", False):
-            try:
-                from ..host_ovs import fetch_all_hosts
-                chassis_hosts = _chassis_hosts_from_engine(ctx)
-                if getattr(a, "host_filter", None) or getattr(a, "name", None):
-                    needle = (getattr(a, "host_filter", None) or getattr(a, "name", None) or "").lower()
-                    if needle and not needle.startswith("port_"):
-                        chassis_hosts = [h for h in chassis_hosts if needle in (h["chassis"] or "").lower() or needle in (h["hostname"] or "").lower() or needle == (h["host_ip"] or "").lower()]
-                if chassis_hosts:
-                    live_map = fetch_all_hosts(chassis_hosts, user=getattr(a, "host_user", None) or "nutanix", ssh_opts=getattr(a, "ssh_opts", None) or "", timeout=6)
-                    for ch, res in live_map.items():
-                        if not res.get("ok"):
-                            live_diags.append(f"host {ch} ({res.get('host_ip')}): {res.get('error') or res.get('raw_error','unreachable')}")
-                    for r in rows:
-                        chassis = r.get("chassis")
-                        port = r.get("port")
-                        live = live_map.get(chassis) or {}
-                        iface = (live.get("interfaces") or {}).get(port) if live else None
-                        if iface:
-                            r["tap"] = iface.get("tap") or iface.get("name")
-                            ofp = iface.get("ofport")
-                            r["ofport"] = ofp
-                        else:
-                            if live.get("error"):
-                                r["tap"] = f"<unfetched: {live.get('error')[:40]}>"
-                            else:
-                                r["tap"] = "<no live data>" if live_map else "<--with-host to fetch>"
-                            r["ofport"] = None
-            except Exception as e:
-                import traceback
-                live_diags.append(f"live fetch error: {e} {traceback.format_exc()[:200]}")
-        else:
+        # fetch tap/ofport exclusively from AHV-GW dump
+        chassis_hosts = _chassis_hosts_from_engine(ctx)
+        if getattr(a, "host_filter", None) or getattr(a, "name", None):
+            needle = (getattr(a, "host_filter", None) or getattr(a, "name", None) or "").lower()
+            if needle and not needle.startswith("port_"):
+                chassis_hosts = [h for h in chassis_hosts if needle in (h["chassis"] or "").lower() or needle in (h["hostname"] or "").lower() or needle == (h["host_ip"] or "").lower()]
+        # unify: _fetch_host_ovs_map decides live vs dump vs both
+        live_map, live_diags = _fetch_host_ovs_map(ctx, a, chassis_hosts, timeout=6)
+        # annotate rows with fetched tap/ofport when available
+        if live_map:
             for r in rows:
-                r["tap"] = "<--with-host to fetch>"
+                chassis = r.get("chassis")
+                port = r.get("port")
+                live = live_map.get(chassis) or {}
+                iface = (live.get("interfaces") or {}).get(port) if live else None
+                if iface:
+                    r["tap"] = iface.get("tap") or iface.get("name")
+                    ofp = iface.get("ofport")
+                    r["ofport"] = ofp
+                else:
+                    r["tap"] = "<no dump data>" if live_map else "<--ahv-dump to fetch>"
+                    r["ofport"] = None
+        else:
+            # no fetch attempted – show hint placeholder
+            for r in rows:
+                r["tap"] = "<--ahv-dump to fetch>"
                 r["ofport"] = None
         bridge_filter = getattr(a, "bridge", None)
         if bridge_filter:
@@ -240,8 +270,8 @@ def _build_host_ovs_rows(ctx, a):
         rows = sorted(rows, key=lambda x: (x.get("chassis") or "", x.get("switch") or "", x.get("port") or ""))
         cols = ["chassis","host_ip","switch","port","type","ips","mac","up","ovs_bridge","tap","ofport","ovs_port_key","ovs_metadata","seen_in"]
         hints = []
-        if not getattr(a, "with_host", False) and rows:
-            hints.append("OVN view only – tap/ofport live on AHV OVSDB. Use `show host-ovs --with-host` (or `trace --with-host`) to SSH and fill tap/ofport.")
+        if not _resolve_ahv_dump(ctx, a) and rows:
+            hints.append("OVN view only – tap/ofport lives in AHV OVSDB conf.db. Pass --ahv-dump /home/nutanix/pc_dump_mini (from `panacea_cli flow_pc_dump.py --output_dir /home/nutanix/pc_dump_mini`) to fill tap/ofport; trace also honours --ahv-dump.")
         for d in live_diags:
             hints.append(f"host fetch: {d} – OVN fallback shown")
         warns = list(getattr(ctx.engine,"warnings",[]) or [])
@@ -271,28 +301,23 @@ def hosts(ctx, a):
 @handler(arg("name", nargs="?", help="chassis/hostname, host IP or logical port"),
          arg("--host", dest="host_filter", metavar="HOST"),
          arg("--bridge", metavar="BRIDGE", help="filter to one OVS bridge (e.g. br-int)"),
-         arg("--with-host", dest="with_host", action="store_true", help="SSH to AHV and fetch live tap/ofport (requires host SSH)"),
-         arg("--host-user", dest="host_user", metavar="USER", help="SSH user for AHV (default: nutanix)"),
-         arg("--ssh-opts", dest="ssh_opts", metavar="OPTS", help="extra ssh -o options"))
+         arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="AHV-GW dump dir for tap/ofport (flow_pc_dump /home/nutanix/pc_dump_mini); only source – no SSH"),
+         arg("--with-host", dest="with_host", action="store_true", help="deprecated alias for --ahv-dump (kept for compat; use --ahv-dump)"),
+         arg("--host-user", dest="host_user", metavar="USER", help="unused (kept for compat)"),
+         arg("--ssh-opts", dest="ssh_opts", metavar="OPTS", help="unused (kept for compat)"))
 def host_ovs(ctx, a):
-    """Per-host OVS view: every OVN port on each chassis with its OVS bridge + live tap/ofport when --with-host."""
-    live_map = {}
-    live_diags = []
-    if a.with_host:
-        try:
-            from ..host_ovs import fetch_all_hosts
-            chassis_hosts = _chassis_hosts_from_engine(ctx)
-            if a.host_filter or a.name:
-                needle = (a.host_filter or a.name).lower()
-                if not needle.startswith("port_"):
-                    chassis_hosts = [h for h in chassis_hosts if needle in (h["chassis"] or "").lower() or needle in (h["hostname"] or "").lower() or needle == (h["host_ip"] or "").lower()]
-            if chassis_hosts:
-                live_map = fetch_all_hosts(chassis_hosts, user=a.host_user or "nutanix", ssh_opts=a.ssh_opts or "", timeout=6)
-                for ch, res in live_map.items():
-                    if not res.get("ok"):
-                        live_diags.append(f"host {ch} ({res.get('host_ip')}): {res.get('error') or res.get('raw_error','unreachable')}")
-        except Exception as e:
-            live_diags.append(f"live fetch error: {e}")
+    """Per-host OVS view: every OVN port on each chassis with its OVS bridge + tap/ofport from --ahv-dump."""
+    # support global --ahv-dump as well
+    if not getattr(a, "ahv_dump", None) and getattr(ctx.opts, "ahv_dump", None):
+        a.ahv_dump = ctx.opts.ahv_dump
+    live_map, live_diags = ({}, [])
+    # SQL path: we still want host_ovs_map for _enriched_text
+    chassis_hosts = _chassis_hosts_from_engine(ctx)
+    if a.host_filter or a.name:
+        needle = (a.host_filter or a.name).lower() if (a.host_filter or a.name) else ""
+        if needle and not needle.startswith("port_"):
+            chassis_hosts = [h for h in chassis_hosts if needle in (h["chassis"] or "").lower() or needle in (h["hostname"] or "").lower() or needle == (h["host_ip"] or "").lower()]
+    live_map, live_diags = _fetch_host_ovs_map(ctx, a, chassis_hosts, timeout=6)
     params = []
     where_sql = ""
     if a.host_filter:
@@ -307,11 +332,11 @@ def host_ovs(ctx, a):
     base_sql = f"SELECT chassis, tunnel_ip AS host_ip, port, switch, type, plain_ips AS ips, mac, up, ovs_port_key, ovs_metadata, seen_in FROM ovn_views.port_meta WHERE chassis IS NOT NULL{where_sql} ORDER BY chassis, switch, port"
     def _text(rows, full=False):
         lines = []
-        if not a.with_host and rows:
-            lines.append("OVN view only – tap/ofport live on AHV OVSDB. Use `show host-ovs --with-host` (or `trace --with-host`) to SSH and fill tap/ofport.")
+        if not getattr(a, "ahv_dump", None) and not _resolve_ahv_dump(ctx, a) and rows:
+            lines.append("OVN view only – tap/ofport lives in AHV OVSDB conf.db. Pass --ahv-dump /home/nutanix/pc_dump_mini to fill tap/ofport.")
         if live_diags:
             for d in live_diags:
-                lines.append(f"host fetch: {d} – OVN fallback shown")
+                lines.append(f"host fetch: {d}")
         return "\n".join(lines) if lines else None
     q = Query(base_sql, params, "chassis host_ip switch port type ips mac up ovs_port_key ovs_metadata seen_in", text=_text)
     if live_map:
@@ -328,7 +353,7 @@ def host_ovs(ctx, a):
                     r["ofport"] = str(ofp) if ofp not in (None, "") else ""
                     r["ovs_bridge"] = "br-int"
                 else:
-                    r["tap"] = f"<unfetched: {live.get('error','no host data')[:40]}>" if live and live.get("error") else "<no live data>"
+                    r["tap"] = "<no dump data>"
                     r["ofport"] = ""
                     r["ovs_bridge"] = "br-int"
             prefix = orig_text(rows2, full2) if orig_text else ""

@@ -56,6 +56,7 @@ def shared():
     o.add_argument("--fail", action="store_true", help="only show failed items (show port_set/verify port_set)")
     o.add_argument("--pager", action="store_true", help="page long output through $PAGER (less/more); same as piping to `| less`")
     o.add_argument("--no-pager", dest="no_pager", action="store_true", help="disable pager even for long output")
+    o.add_argument("--ahv-dump", dest="ahv_dump", metavar="DIR", help="AHV Gateway dump dir (flow_pc_dump /home/nutanix/pc_dump_mini) for tap/ofport; only source – no SSH (also via $OVNQL_AHV_DUMP)")
     o.add_argument("-h", "--help", action="store_true")
     # IDF enrichment – auto on PC when probe/idfcli present, explicit opt-in/out available
     o.add_argument("--with-idf", dest="with_idf", action="store_true", help="enable IDF enrichment (VM names, DHCP IPs, VPC categories)")

@@ -765,9 +765,10 @@ TRACE_ROW_COLS = {
     SPORT,
     arg("--both", action="store_true", help="trace both directions (default)"),
     arg("--one-way", action="store_true", help="trace only the forward direction (from -> to)"),
-    arg("--with-host", dest="with_host", action="store_true", help="SSH to AHV and fill real tap/ofport in tcpdump plan (requires host SSH via PC→CVM→AHV)"),
-    arg("--host-user", dest="host_user", metavar="USER", help="SSH user for AHV hosts (default: nutanix)"),
-    arg("--ssh-opts", dest="ssh_opts", metavar="OPTS", help="extra ssh -o options for host fetch"),
+    arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="AHV-GW dump dir for tap/ofport (flow_pc_dump /home/nutanix/pc_dump_mini); only source – no SSH"),
+    arg("--with-host", dest="with_host", action="store_true", help="deprecated alias for --ahv-dump (kept for compat; use --ahv-dump)"),
+    arg("--host-user", dest="host_user", metavar="USER", help="unused (kept for compat)"),
+    arg("--ssh-opts", dest="ssh_opts", metavar="OPTS", help="unused (kept for compat)"),
 )
 def trace(ctx, a):
     src_arg = a.src or a.src_pos
@@ -801,12 +802,16 @@ def trace(ctx, a):
     if not a.one_way:
         dir_pairs.append((d2, dst_port, dst_ips, src_port, src_ips))
 
-    # Optional host OVS live fetch for tap/ofport enrichment
+    # Host OVS tap/ofport exclusively from AHV-GW dump (no SSH)
+    if not getattr(a, "ahv_dump", None) and getattr(ctx.opts, "ahv_dump", None):
+        a.ahv_dump = ctx.opts.ahv_dump
+    dump_dir = getattr(a, "ahv_dump", None) or (getattr(ctx.opts, "ahv_dump", None) if ctx and getattr(ctx, "opts", None) else None)
+    if not dump_dir:
+        import os as _os
+        dump_dir = _os.environ.get("OVNQL_AHV_DUMP") or _os.environ.get("AHV_DUMP")
     host_ovs_map = None
-    if getattr(a, "with_host", False):
+    if dump_dir:
         try:
-            from ..host_ovs import fetch_all_hosts
-            # Collect chassis – try SQL first, fallback to pure Net (demo/live without SQL engine)
             eng0 = ctx.engine
             chassis_hosts = []
             try:
@@ -819,13 +824,11 @@ def trace(ctx, a):
                         tip = tip.split(",")[0].strip()
                     chassis_hosts.append({"chassis": r["chassis"], "hostname": r["hostname"], "host_ip": tip, "tunnel_ip": tip})
             except Exception:
-                # pure-Python fallback (demo mode): derive from Net
                 from ..handlers.routing import load_net as _load_net
                 try:
                     nn = _load_net(eng0)
                     for lbl, (enc_type, ip) in (nn.encap or {}).items():
                         chassis_hosts.append({"chassis": lbl, "hostname": lbl, "host_ip": ip, "tunnel_ip": ip})
-                    # also enrich hostname from data if available
                     for ch in nn.data.get(("ovn_sb", "Chassis"), []):
                         from ..paths import _chassis_label as _lbl2
                         lbl2 = _lbl2(ch)
@@ -834,7 +837,6 @@ def trace(ctx, a):
                                 h["hostname"] = ch["hostname"]
                 except Exception:
                     pass
-            # IDF enrichment for cvm_ip
             try:
                 from ..idf import host_details_for_chassis
                 from ..idf.source import IdfSource
@@ -848,12 +850,15 @@ def trace(ctx, a):
             except Exception:
                 pass
             if chassis_hosts:
-                host_results = fetch_all_hosts(chassis_hosts, user=getattr(a, "host_user", None) or "nutanix", ssh_opts=getattr(a, "ssh_opts", None) or "", timeout=6)
-                # Flatten to iface-id → {tap, ofport}
                 host_ovs_map = {}
-                for res in host_results.values():
-                    for iface_id, info in (res.get("interfaces") or {}).items():
-                        host_ovs_map[iface_id] = info
+                try:
+                    from ..host_ovs_dump import fetch_from_dump
+                    dm_results = fetch_from_dump(chassis_hosts, dump_dir)
+                    for res in dm_results.values():
+                        for iface_id, info in (res.get("interfaces") or {}).items():
+                            host_ovs_map[iface_id] = info
+                except Exception:
+                    pass
             else:
                 host_ovs_map = {}
         except Exception:

@@ -165,6 +165,7 @@ ovnql [connection] <command> [--format json|table|csv|ndjson] [--json]
 | `--full` | Full UUIDs (not 8-char) | `show vpc --full` |
 | `--raw` | OVN raw match exprs | `show acl --raw` |
 | `--prompt` | Hash/copy-paste hints | `verify web1 db1 --prompt` |
+| `--ahv-dump DIR` | AHV GW dump dir for tap/ofport in `trace`/`show host-ovs` (also `$OVNQL_AHV_DUMP`) | `ovnql --ahv-dump /home/nutanix/pc_dump_mini trace web1 db1` |
 | `--pager` | Page long output (`$PAGER`/`less`/`more`) | `show port_set --pager` or `show port_set \| more` |
 | `--no-pager` | Disable auto-pager | `show port_set --no-pager` |
 | `--show-sql` | Print SQL, don't run | `show vpc --show-sql` |
@@ -301,6 +302,8 @@ ovnql --demo show physical-switches
 ovnql --demo show vpn                    # chassis ↔ chassis + IPsec
 ovnql --demo show tunnels                # VNI ↔ switch/router, tunnel EPs
 ovnql --demo show chassis                # hypervisors, tunnels, lag
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show host-ovs  # per-host OVS: OVN port → tap/ofport (dump-only; needs AHV GW dump)
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show host-ovs --host Caesars11-4 --host 10.35.140.65  # filter by chassis/IP
 ```
 
 ### OVN-IC & System
@@ -373,6 +376,28 @@ ovnql --demo trace web1 10.96.0.10 --proto tcp --dport 5432      # LB VIP → ba
 ```
 
 Each hop: switch/router/chassis, in/out interface (type, IP, MAC, key, peer), ACL verdict, route selection (winner + losers, PBR, L2 mangle, ARP), tunnel (GENEVE VNI, keys, `geneve_opt`), tcpdump plan (VM ingress, tunnel, VM egress), Mermaid.
+
+**AHV tap/ofport (dump-only):** OVN knows logical port `port_xxx → chassis/tunnel_ip`, but the Linux tap device (`tapN`) and datapath `ofport` live only in AHV's OVSDB `conf.db` (`Interface name/ofport`). PC→AHV SSH is firewalled, so `ovnql` gets this exclusively from a `panacea_cli` AHV Gateway mTLS dump — no SSH fallback.
+
+```bash
+# 1. On Prism Central (PCVM 10.35.138.217), collect the dump via AHV GW (port 7030, ClusterHealthService cert):
+panacea_cli --panacea-host 127.0.0.1 flow_pc_dump.py --output_dir /home/nutanix/pc_dump_mini
+# → writes /home/nutanix/pc_dump_mini/ahv_gateway/<ahv_ip>/files/etc/openvswitch/conf.db
+
+# 2. Use the dump for tap/ofport:
+ovnql --ahv-dump /home/nutanix/pc_dump_mini trace web1 db1 --proto tcp --dport 5432
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show host-ovs
+# env-var form:
+export OVNQL_AHV_DUMP=/home/nutanix/pc_dump_mini
+ovnql trace web1 db1
+
+# Effect: `trace` hops show `tap=tap37 ofport=112` on the owning chassis and the
+# tcpdump plan becomes `tcpdump -i tap37` (not placeholder `<vm-iface>`);
+# `show host-ovs` fills the TAP/OFPORT columns. Without --ahv-dump they stay
+# placeholder / `<--ahv-dump to fetch>` by design.
+```
+
+Pass `--ahv-dump DIR` globally (`--ahv-dump` in `ovnql trace|show host-ovs`, also `OVNQL_AHV_DUMP` env). `trace` honors both the handler flag and the global `ovnql --ahv-dump DIR trace ...`; `handlers/trace.py` and `trace/core.py` (pure-Python `python3 -m ovnql`) share the same dump wiring.
 
 ---
 

@@ -255,13 +255,31 @@ def run_pure(path, args, opts, engine):
         except Exception as e:
             raise
     if p == ("trace",) or p == ("trace", ""):
-        res = _run_trace(engine, args)
+        old_opts = getattr(engine, "_py_opts", None)
+        engine._py_opts = opts
+        try:
+            res = _run_trace(engine, args)
+        finally:
+            if old_opts is None:
+                try: delattr(engine, "_py_opts")
+                except: pass
+            else:
+                engine._py_opts = old_opts
     elif p == ("verify",) or p == ("verify", ""):
         res = _run_verify(engine, args)
     elif p == ("show", "path"):
         if not hasattr(args, "one_way") or args.one_way is None:
             args.one_way = True
-        return _run_trace(engine, args)
+        old_opts2 = getattr(engine, "_py_opts", None)
+        engine._py_opts = opts
+        try:
+            return _run_trace(engine, args)
+        finally:
+            if old_opts2 is None:
+                try: delattr(engine, "_py_opts")
+                except: pass
+            else:
+                engine._py_opts = old_opts2
     elif p == ("sql",):
         sql = getattr(args, "query", None) or getattr(args, "sql", None) or getattr(args, "statement", "") or " ".join(getattr(args, "rest", []) or [])
         # pure python minimal sql for tests: SELECT count(*) with ip_match

@@ -75,7 +75,7 @@ FOREST = {
         "chassis": Leaf("overlay:chassis", "hypervisors, tunnels, config lag", "sb", ic="ic:gateways"),
         "host": Leaf("host:hosts", "AHV hosts (chassis + host_ip/cvm_ip/bmc_ip via IDF)"),
         "hosts": Leaf("host:hosts", "AHV hosts (chassis + host_ip/cvm_ip/bmc_ip via IDF)"),
-        "host-ovs": Leaf("host:host_ovs", "per-host OVS ports: OVN port → bridge/tap/ofport (live via --with-host)"),
+        "host-ovs": Leaf("host:host_ovs", "per-host OVS ports: OVN port → bridge/tap/ofport via --ahv-dump /home/nutanix/pc_dump_mini"),
         "host-bridges": Leaf("host:host_ovs", "per-host OVS bridges (alias of host-ovs)"),
         "ovs": Leaf("host:host_ovs", "per-host OVS ports (alias of host-ovs)"),
         # OVN-IC
