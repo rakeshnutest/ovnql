@@ -71,13 +71,8 @@ def _host_matches(host_key: str, filt: str | None) -> bool:
 
 def _fmt_time_range(start_ts, end_ts) -> str:
     try:
-        # start_ts/end_ts are pandas timestamps
         s = start_ts.strftime("%Y-%m-%d %H:%M") if hasattr(start_ts, "strftime") else str(start_ts)
-        e = end_ts.strftime("%H:%M") if hasattr(end_ts, "strftime") else str(end_ts)
-        # if same day, shorten
-        if hasattr(start_ts, "date") and hasattr(end_ts, "date") and start_ts.date() == end_ts.date():
-            s2 = start_ts.strftime("%H:%M")
-            return f"{start_ts.strftime('%Y-%m-%d')} {s2}→{e}"
+        e = end_ts.strftime("%Y-%m-%d %H:%M") if hasattr(end_ts, "strftime") else str(end_ts)
         return f"{s} → {e}"
     except Exception:
         return f"{start_ts} → {end_ts}"
@@ -189,8 +184,8 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
                                 continue
                         except Exception:
                             pass
-                    # threshold on pct-based anomalies (Interface Saturation + Bandwidth Saturation)
-                    if threshold is not None and an.metric in ("%ifutil", "rxkB/s (Rx)", "txkB/s (Tx)", "rxkB/s", "txkB/s") and an.anomaly_type in ("Interface Saturation", "Bandwidth Saturation") and an.peak_value < float(threshold):
+                    # threshold on %ifutil-based saturation only (Garuda: Interface Saturation %ifutil >=80); bandwidth vs synthetic 1Gbps is not saturation
+                    if threshold is not None and an.anomaly_type == "Interface Saturation" and an.metric == "%ifutil" and an.peak_value < float(threshold):
                         continue
                     anomalies_all.append({
                         "host": host_key,
@@ -217,9 +212,11 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
         lst = anom_by_key.get((host_key, nic), [])
         if not lst:
             return "", 0, ""
-        # worst severity first
+        # Garuda: saturation is %ifutil >=80; prioritize Interface Saturation over synthetic bandwidth vs default 1Gbps
+        iface_sat = [x for x in lst if x.get("type") == "Interface Saturation"]
+        pool = iface_sat if iface_sat else lst
         order = {"critical": 0, "warning": 1, "info": 2}
-        lst_sorted = sorted(lst, key=lambda x: (order.get(x.get("severity",""), 9), -float(x.get("peak",0) or 0)))
+        lst_sorted = sorted(pool, key=lambda x: (order.get(x.get("severity",""), 9), -float(x.get("peak",0) or 0)))
         worst = lst_sorted[0]
         # e.g. "warning: Interface Saturation 87.2% (2 events)"
         label = f"{worst['severity']}: {worst['type']} {worst['peak']}{worst['metric']} ({len(lst)}×)"
@@ -276,19 +273,8 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
             peak_ifutil = None
             avg_ifutil = None
             util_src = None
-        # threshold filter: use max of %ifutil and computed util (so bandwidth saturation >80 counts even if %ifutil low)
+        # threshold filter: Garuda defines saturation as %ifutil >=80 (sar kernel util), not synthetic bandwidth vs default 1Gbps
         peak_for_threshold = peak_ifutil
-        try:
-            candidates = [peak_ifutil]
-            if util_comb_col and not udf[util_comb_col].dropna().empty:
-                candidates.append(float(udf[util_comb_col].max()))
-            if util_rx_col and not udf[util_rx_col].dropna().empty:
-                candidates.append(float(udf[util_rx_col].max()))
-            if util_tx_col and not udf[util_tx_col].dropna().empty:
-                candidates.append(float(udf[util_tx_col].max()))
-            peak_for_threshold = max([c for c in candidates if c is not None], default=peak_ifutil)
-        except Exception:
-            peak_for_threshold = peak_ifutil
         if threshold is not None and peak_for_threshold is not None and peak_for_threshold < float(threshold):
             continue
         # pps peaks
@@ -336,14 +322,14 @@ def _build_summary_pandas(dump_dir, window_secs, host_filter, iface_filter, limi
             if ifutil_col and not udf[ifutil_col].dropna().empty and peak_ifutil is not None:
                 peak_row = udf.loc[udf[ifutil_col].idxmax()]
                 pt = peak_row.get("timestamp")
-                peak_time = pt.strftime("%H:%M:%S") if hasattr(pt, "strftime") else str(pt)
+                peak_time = pt.strftime("%Y-%m-%d %H:%M:%S") if hasattr(pt, "strftime") else str(pt)
             elif pps_peak is not None:
                 # fallback: peak pps time
                 c2 = "rxpck/s"
                 if c2 in udf.columns:
                     peak_row = udf.loc[udf[c2].idxmax()]
                     pt = peak_row.get("timestamp")
-                    peak_time = pt.strftime("%H:%M:%S") if hasattr(pt, "strftime") else str(pt)
+                    peak_time = pt.strftime("%Y-%m-%d %H:%M:%S") if hasattr(pt, "strftime") else str(pt)
         except Exception:
             peak_time = ""
         row = {
@@ -528,15 +514,8 @@ def _build_rows_pandas(dump_dir, window_secs, host_filter, iface_filter, limit, 
                     util_tx = row.get("util_tx_pct")
                     util_comb = row.get("util_combined_pct")
                     if threshold is not None:
-                        cands = []
-                        for v in (ifutil, util_comb, util_rx, util_tx):
-                            if v is not None and not pd.isna(v):
-                                try:
-                                    cands.append(float(v))
-                                except Exception:
-                                    pass
-                        check_val = max(cands) if cands else None
-                        if check_val is None or float(check_val) < float(threshold):
+                        # Garuda: only %ifutil is the saturation signal; synthetic bandwidth util vs 1Gbps is not thresholded
+                        if ifutil is None or pd.isna(ifutil) or float(ifutil) < float(threshold):
                             continue
                     edev_vals = {}
                     try:
@@ -591,7 +570,7 @@ def _build_rows_pandas(dump_dir, window_secs, host_filter, iface_filter, limit, 
                                 continue
                         except Exception:
                             pass
-                    if threshold is not None and an.metric in ("%ifutil", "rxkB/s (Rx)", "txkB/s (Tx)", "rxkB/s", "txkB/s") and an.anomaly_type in ("Interface Saturation", "Bandwidth Saturation") and an.peak_value < float(threshold):
+                    if threshold is not None and an.anomaly_type == "Interface Saturation" and an.metric == "%ifutil" and an.peak_value < float(threshold):
                         continue
                     anomalies_all.append({
                         "host": host_key,
