@@ -1,0 +1,83 @@
+.TH OVNQL-SHOW-TCP-LOSS 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show tcp loss \- TCP retrans/loss evidence from SAR EDEV drops per host/iface
+.SH SYNOPSIS
+.B ovnql show tcp loss
+.RI [ WINDOW ]
+.RI [ HOST ]
+.RI [ IFACE ]
+.RI [ fail ]
+.RI [ --threshold " PCT" ]
+.RI [ OPTIONS ]
+.br
+.B ovnql --ahv-dump DIR show tcp loss -1h --host 10.35.140.65 --fail
+.SH DESCRIPTION
+Filtered SAR view that surfaces TCP-impacting anomalies: Packet Drops, Error Spike, and Packet Flood as seen in SAR EDEV (rxdrop/s, txdrop/s, rxerr/s, txerr/s). Same underlying table as link saturation but filtered to tcp-loss-relevant anomaly types.
+.PP
+Intended as the CLI answer to "show tcp loss" — if vm-to-vm TCP retransmits are observed, this command locates the host/interface where the kernel is dropping or erroring, with peak pps/drop rates and status.
+.SH OPTIONS
+.TP
+.BR WINDOW "  (positional, e.g. -1h)"
+Time window, same as link saturation. See
+.BR ovnql-show-link-saturation (1).
+.TP
+.BI --since " WINDOW" " | --window WINDOW | --from WINDOW | --range WINDOW"
+Alias for WINDOW. Same logic as link saturation.
+.TP
+.BI --host " HOST" " (positional also)"
+Host filter, comma-separated. Same logic as link saturation.
+.TP
+.BI --iface " IFACE" " | --interface IFACE (positional also)"
+Interface filter. Same logic as link saturation.
+.TP
+.BI --speed " SPEED"
+Link speed for synthetic util fallback. Same logic as link saturation.
+.TP
+.BI --threshold " PCT"
+Hide rows where metric < PCT. For tcp loss the threshold still applies to %ifutil/bandwidth util; drop/error anomalies use absolute pps thresholds but are also hidden if peak_value < PCT when PCT >= 80 is set.
+.TP
+.B fail " / --fail"
+Only show failed (WARNING/CRITICAL) tcp-loss rows. Same fail_only logic as link saturation.
+.TP
+.B anomalies-only " / --anomalies-only"
+Only rows with at least one anomaly of the tcp-loss set.
+.TP
+.B detail " / --detail"
+Per-interval detail instead of per-NIC summary. Same capping as link saturation (2000/nic, 5000 hard).
+.TP
+.BI --ahv-dump " DIR" " | --sar-dump DIR | --dump DIR"
+Dump dir override. Same autodiscovery as link saturation.
+.SH HOW IT WORKS
+.RS
+.nf
+show tcp loss = _filtered_saturation(allowed_types=_TCP_LOSS_TYPES)
+
+_TCP_LOSS_TYPES = {"Packet Drops", "Error Spike", "Packet Flood"}
+  -> _build_summary_pandas(..., fail_only=...)  (full SAR parse + anomaly detection)
+  -> filter anomalies to allowed_types
+  -> keep rows whose anomaly string contains any allowed type
+     (or, when not fail_only, keep rows with no anomaly too)
+  -> render same columns as link saturation (host/nic/%ifutil/pps/anomaly/status)
+.fi
+.RE
+Anomaly definitions (Garuda-faithful):
+.RS
+.nf
+Packet Drops:  rxdrop/s or txdrop/s >= 1/s warn, 5/s crit
+Error Spike:   rxerr/s or txerr/s >= 1/s warn, 10/s crit
+Packet Flood:  pps >= 1000/s warn, 5000/s crit with high drop correlation
+.fi
+.RE
+.SH EXAMPLES
+.nf
+ovnql --demo show tcp loss
+ovnql --demo show tcp loss --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show tcp loss fail --threshold 80
+ovnql show tcp loss -1h --host 10.35.140.65 --fail --json | jq .
+ovnql --ahv-dump ./pc_dump_mini show tcp loss --host 10.35.140.65,10.35.140.66 --detail
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-link-saturation (1),
+.BR ovnql-show-ping-loss (1),
+.BR ovnql-show-latency (1)

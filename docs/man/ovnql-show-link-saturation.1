@@ -1,0 +1,250 @@
+.TH OVNQL-SHOW-LINK-SATURATION 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show link saturation \- SAR link-health: %ifutil + bandwidth per host/iface (AHV+PC, dump-only, OOM-safe)
+.SH SYNOPSIS
+.B ovnql show link saturation
+.RI [ WINDOW ]
+.RI [ HOST ]
+.RI [ IFACE ]
+.RI [ fail ]
+.RI [ anomalies-only ]
+.RI [ detail ]
+.RI [ OPTIONS ]
+.br
+.B ovnql show link saturation --since WINDOW --host HOST --iface IFACE --speed SPEED --threshold PCT --fail --anomalies-only --detail --ahv-dump DIR
+.br
+.B ovnql --ahv-dump DIR show link saturation -1h --host 10.35.140.65 --threshold 80
+.br
+Aliases:
+.B show links saturation
+.RB ", " show saturation
+.SH DESCRIPTION
+Summarizes per-host/per-NIC link health from
+.BR sar
+network reports (DEV and EDEV sections). One row per host/interface with
+peak and average %ifutil, pps (packets/s), rxkB/s, txkB/s, rxcmp/s, txcmp/s, rxmcst/s,
+time range, peak time, anomaly summary, status (OK/WARNING/CRITICAL), and health score.
+.PP
+Data source is strictly dump-only (no SSH to AHV). The handler discovers SAR text from:
+.RS
+.nf
+<dump>/ahv_gateway/<host_ip>/files/var/log/sa/sa*  (AHV hosts, via `sar -f`)
+/var/log/sa/sa* and /var/log/sa/sar*                 (PC itself if dump contains it)
+.fi
+.RE
+Each candidate directory is probed by
+.BR ovnql/sar/dump.py:autodiscover_dump_dir()
+which validates the ahv_gateway layout and falls back through
+.BR DEFAULT_DUMP_CANDIDATES
+.RB "(" "/home/nutanix/pc_dump_mini, /tmp/pc_dump_mini, pc_dump_mini, ./pc_dump_mini"
+plus $OVNQL_SAR_DUMP / $SAR_DUMP / $OVNQL_AHV_DUMP / $AHV_DUMP).
+.PP
+Output columns (table mode):
+.RS
+.nf
+host  nic  time_range  peak_time  %ifutil_peak  %ifutil_avg  pps_peak  rxpps  txpps  rxkB  txkB  anomaly  anomaly_count  intervals  status  health
+.fi
+.RE
+With
+.B fail
+an extra
+.B lldp
+column appears (ToR switch and port from AHV LLDP dump via host_ovs_dump.dump_lacp).
+.SH OPTIONS
+Each option: what it does, why to use it, example, logic.
+.TP
+.BR WINDOW "  (positional, e.g. -1h)"
+Time window. Syntax: <N><unit> where unit is m/h/d, range 1m..30d. Also accepted with leading dash: -1h, -24h, -7d.
+.RS
+.I Why:
+scope SAR parsing to the last hour/day instead of the whole sa* history.
+.br
+.I Example:
+.B "ovnql --demo show link saturation -1h"
+.br
+.B "ovnql show link saturation -24h --threshold 80"
+.br
+.I Logic:
+idf/cadmus.py:parse_window() converts to seconds; sar/parser.py only keeps intervals whose timestamp is within window_secs of the newest interval. Default when omitted: all intervals in dump.
+.RE
+.TP
+.BI --since " WINDOW" " | --window WINDOW | --from WINDOW | --range WINDOW"
+Alias for positional WINDOW. All map to the same window_secs.
+.RS
+.I Why:
+explicit flag form when positional would be ambiguous (e.g. host IP looks like window).
+.br
+.I Example:
+.B "ovnql show link saturation --since -1h"
+.br
+.B "ovnql show link saturation --window 24h --host 10.35.140.65"
+.br
+.I Logic:
+_resolve_window_secs() probes --since/--window/--from/--range/window in priority order, then falls back to _parse_window_arg().
+.RE
+.TP
+.BI --host " HOST" " (positional HOST also accepted without --)"
+Filter to one host. Value is substring-matched against the host key (IP or hostname). Comma-separated list is supported for 100s of hosts.
+.RS
+.I Why:
+focus on a suspect AHV host without scanning all hosts in a large cluster.
+.br
+.I Example:
+.B "ovnql show link saturation --host 10.35.140.65"
+.br
+.B "ovnql show link saturation 10.35.140.65"
+.br
+.B "ovnql show link saturation --host 10.35.140.65,10.35.140.66 --threshold 80"
+.br
+.I Logic:
+_host_matches(host_key, filt) splits on commas, lowercases both sides, and checks substring containment. Matching is done inside _build_summary_pandas() before aggregation, so non-matching hosts never allocate DFs (OOM-safe). Unreachable hosts still appear as placeholder rows with status unknown.
+.RE
+.TP
+.BI --iface " IFACE" " | --interface IFACE  (positional also accepted)"
+Filter to one interface name (eth0, br0, tapXYZ, vnetN, etc.).
+.RS
+.I Why:
+isolate a saturated bond member or tap.
+.br
+.I Example:
+.B "ovnql show link saturation --iface eth0"
+.br
+.B "ovnql show link saturation --host 10.35.140.65 --iface br0"
+.br
+.I Logic:
+sar/network_analyzer.py:network_for_nic() is called per NIC; iface_filter is passed as nics= filter so only that NIC's NetworkAnalyzer runs. Also filters anomalies via nics=.
+.RE
+.TP
+.BI --speed " SPEED"
+Link speed for %ifutil calculation. Values: 1 Gbps, 10 Gbps, 25 Gbps, 40 Gbps, 100 Gbps. Default 1 Gbps.
+.RS
+.I Why:
+%ifutil = (rxpck/s + txpck/s) * 8 * 100 / speed_bps in sar, but ovnql also computes synthetic bandwidth util vs speed for threshold checks; tell it the real uplink speed so 80% means 80% of that link.
+.br
+.I Example:
+.B "ovnql show link saturation --speed 10Gbps --threshold 80"
+.br
+.B "ovnql show link saturation --speed 25Gbps -1h"
+.br
+.I Logic:
+sar/sar_config.py:SPEED_BPS maps label to bps; thresholds for Bandwidth Saturation are scaled via DEFAULT_THRESHOLDS; peak %ifutil column already comes from sar's own %ifutil (kernel-reported), while --speed affects the fallback bandwidth-util check.
+.RE
+.TP
+.BI --threshold " PCT"
+Only show rows where the metric >= PCT. For link saturation this means %ifutil >= PCT or bandwidth util >= PCT (Garuda warn 80, crit 90).
+.RS
+.I Why:
+hide healthy links and surface only saturated ones in a large deployment.
+.br
+.I Example:
+.B "ovnql show link saturation --threshold 80"
+.br
+.B "ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation -1h --threshold 80 --fail"
+.br
+.I Logic:
+_make_thresholds(base, pct) overrides Garuda DEFAULT_THRESHOLDS with the supplied PCT for percent-based thresholds; error/drop thresholds (absolute pps) are not overridden. _build_summary_pandas() then filters rows: if peak_ifutil or bandwidth util < thr, row is dropped. Also filters anomalies whose peak_value < thr for saturation-type anomalies.
+.RE
+.TP
+.B fail "  (bare flag-only, no -- needed)  |  --fail"
+Only show failed rows: status WARNING or CRITICAL. Adds LLDP column with ToR switch/port.
+.RS
+.I Why:
+quick triage: see only links that crossed Garuda warning/critical thresholds.
+.br
+.I Example:
+.B "ovnql show link saturation fail"
+.br
+.B "ovnql show link saturation --fail"
+.br
+.B "ovnql show link saturation -1h fail --threshold 80"
+.br
+.I Logic:
+Status comes from _status_from_util(peak_ifutil, warn_thr, crit_thr) where warn_thr/crit_thr default 80/90 (or threshold-overridden). Rows with status not in (WARNING, CRITICAL) are dropped when fail_only=True. Fail also enables LLDP enrichment via _lldp_lookup(dump_dir) which joins ahv_gateway/<host>/lldpctl JSON on (host_ip, iface) and adds lldp column.
+.RE
+.TP
+.B anomalies-only "  (bare)  |  --anomalies-only"
+Only show rows that have at least one Garuda anomaly (any type: Packet Drops, Error Spike, etc.).
+.RS
+.I Why:
+focus on links that the detector flagged, even if %ifutil is low (drop/error path vs saturation path).
+.br
+.I Example:
+.B "ovnql show link saturation anomalies-only"
+.br
+.B "ovnql show link saturation -1h --anomalies-only --threshold 80"
+.br
+.I Logic:
+After detect_anomalies() runs per NIC, _build_summary_pandas() skips rows where anomalies list is empty when anomalies_only=True.
+.RE
+.TP
+.B detail "  (bare)  |  --detail"
+Per-interval detail rows instead of one summary row per NIC. Shows time, %ifutil, pps per interval window.
+.RS
+.I Why:
+drill into when exactly a spike happened.
+.br
+.I Example:
+.B "ovnql show link saturation --host 10.35.140.65 --detail"
+.br
+.B "ovnql show link saturation -1h --host 10.35.140.65 --iface eth0 --detail"
+.br
+.I Logic:
+When detail=True, _build_summary_pandas() emits one row per interval (capped at 2000/nic, hard 5000 total, tail-truncated for OOM safety) with time/%ifutil/pps columns. Summary mode (default) aggregates to peak/avg.
+.RE
+.TP
+.BI --ahv-dump " DIR" " | --sar-dump DIR | --dump DIR"
+Override dump directory. Autodiscovered if omitted.
+.RS
+.I Why:
+point at a freshly collected pc_dump_mini or a different cluster's dump.
+.br
+.I Example:
+.B "ovnql --ahv-dump /tmp/pc_dump_mini show link saturation -1h"
+.br
+.B "ovnql --ahv-dump ./pc_dump_mini show link saturation --fail"
+.br
+.I Logic:
+_resolve_dump(ctx, a) checks ctx.opts.ahv_dump / a.ahv_dump / a.sar_dump / a.dump, then env vars, then DEFAULT_DUMP_CANDIDATES. Validates by checking for ahv_gateway/ subdirs.
+.RE
+.SH HOW IT WORKS
+SAR text collection:
+.RS
+.nf
+sa* (binary) -> sar_text_from_sa_path() -> sar -f <file> -n DEV -n EDEV (text)
+  -> parse_sar_text() -> {nic: {timestamp: {rxpck, txpck, %ifutil, rxdrop, txdrop, rxerr, txerr, ...}}}
+  -> NetworkAnalyzer(nic) -> network_for_nic() computes rates/util
+  -> detect_anomalies(parsed, speed, thresholds, nics) -> [Anomaly{type, severity, peak_value, host, nic, ts}]
+  -> _build_summary_pandas() joins utilization + anomalies + LLDP -> rows
+.fi
+.RE
+.PP
+Garuda thresholds (sar/sar_config.py:DEFAULT_THRESHOLDS):
+.RS
+.nf
+Bandwidth Saturation:  warn 80% crit 90%  (synthetic vs --speed)
+Interface Saturation:  warn 80% crit 90%  (%ifutil from kernel)
+Packet Drops:          warn 1/s crit 5/s
+Error Spike:           warn 1/s crit 10/s
+Packet Flood:          warn 1000/s crit 5000/s
+Traffic Asymmetry:     warn 10x crit 50x ratio
+Sudden Traffic Drop:   warn 80% crit 95% drop
+.fi
+.RE
+.PP
+OOM safety: sar text is tail-capped at 30k lines before pandas; per-NIC streaming (never one giant DF); summary mode emits 1 row/nic; detail mode emits <=2000 intervals/nic; RSS guard via idf.cadmus.install_local_oom_guard(900).
+.SH EXAMPLES
+.nf
+ovnql --demo show link saturation -1h
+ovnql --demo show link saturation -24h --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation -1h --host 10.35.140.65
+ovnql show link saturation fail --threshold 80 --ahv-dump /home/nutanix/pc_dump_mini
+ovnql show link saturation -1h --host 10.35.140.65,10.35.140.66 --iface eth0 --threshold 80
+ovnql --demo show link saturation --json | jq '.[] | select(.status=="CRITICAL")'
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-link-saturation-fail (1),
+.BR ovnql-show-tcp-loss (1),
+.BR ovnql-show-ping-loss (1),
+.BR ovnql-show-latency (1),
+.BR sar (1)

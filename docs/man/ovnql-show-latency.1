@@ -1,0 +1,75 @@
+.TH OVNQL-SHOW-LATENCY 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show latency \- latency evidence from SAR asymmetry + sudden-drop per host/iface
+.SH SYNOPSIS
+.B ovnql show latency
+.RI [ WINDOW ]
+.RI [ HOST ]
+.RI [ IFACE ]
+.RI [ fail ]
+.RI [ --threshold " PCT" ]
+.RI [ OPTIONS ]
+.br
+.B ovnql --ahv-dump DIR show latency -1h --host 10.35.140.65
+.br
+.B ovnql show latency fail
+.SH DESCRIPTION
+Filtered SAR view that surfaces latency-correlated anomalies: Sudden Traffic Drop, Traffic Asymmetry, Bandwidth Saturation, and Interface Saturation. These patterns often accompany queue buildup, path changes, or head-of-line blocking that users perceive as latency even before packets are dropped.
+.PP
+Without
+.B fail
+the command shows all matching rows (including OK) so the operator sees baseline. With
+.B fail
+it hides OK and surfaces only WARNING/CRITICAL (see
+.BR ovnql-show-latency-fail (1)).
+.SH OPTIONS
+All base options mirror
+.BR ovnql-show-link-saturation (1).
+Per-option Why/Example/Logic from that page applies. Notable for latency:
+.TP
+.BI --threshold " PCT"
+For latency types the threshold gates %ifutil/bandwidth util (warn 80 crit 90). Asymmetry and sudden-drop anomalies have their own ratio thresholds (asymmetry 10x warn/50x crit, sudden drop 80%/95%), but --threshold also hides anomalies whose peak_value < PCT when PCT is set.
+.TP
+.B fail " / --fail (also: show latency fail)"
+Only WARNING/CRITICAL latency rows. See latency-fail page.
+.TP
+.B anomalies-only " / --anomalies-only"
+Hide rows with no latency-type anomaly.
+.TP
+.B detail " / --detail"
+Per-interval latency detail (time, %ifutil, pps) instead of per-NIC summary.
+.SH HOW IT WORKS
+.RS
+.nf
+show latency = _filtered_saturation(allowed_types=_LATENCY_TYPES)
+
+_LATENCY_TYPES = {"Sudden Traffic Drop", "Traffic Asymmetry",
+                  "Bandwidth Saturation", "Interface Saturation"}
+  -> _build_summary_pandas(..., fail_only=...)  (full SAR parse + detection)
+  -> filter anomalies to allowed_types
+  -> keep rows whose anomaly string matches any allowed type
+     (without fail: also keep rows with no anomaly so baseline is visible)
+.fi
+.RE
+Anomaly thresholds:
+.RS
+.nf
+Sudden Traffic Drop:  pps drops 80% warn, 95% crit between intervals
+Traffic Asymmetry:    rx/tx ratio >= 10x warn, 50x crit
+Bandwidth Saturation: synthetic pps*8/speed >= 80% warn, 90% crit
+Interface Saturation: %ifutil >= 80% warn, 90% crit
+.fi
+.RE
+.SH EXAMPLES
+.nf
+ovnql --demo show latency
+ovnql --demo show latency --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show latency -1h --host 10.35.140.65
+ovnql show latency fail --threshold 80 --ahv-dump /home/nutanix/pc_dump_mini
+ovnql --ahv-dump ./pc_dump_mini show latency --host 10.35.140.65 --detail --json | jq .
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-latency-fail (1),
+.BR ovnql-show-link-saturation (1),
+.BR ovnql-show-tcp-loss (1)

@@ -307,6 +307,10 @@ ovnql --ahv-dump /home/nutanix/pc_dump_mini show host-ovs  # per-host OVS: OVN p
 ovnql --ahv-dump /home/nutanix/pc_dump_mini show host-ovs --host Caesars11-4 --host 10.35.140.65  # filter by chassis/IP
 ```
 
+### Man pages & Info manual
+
+Per-command man pages (troff) live in `docs/man/`: `man -l docs/man/ovnql.1`, `man -l docs/man/ovnql-show-link-saturation.1`, etc. Installed: `sudo cp docs/man/*.1 /usr/local/share/man/man1/ && mandb`. Long-form manual: [`docs/info/manual.md`](info/manual.md) (architecture, data flows, per-option deep dive, troubleshooting, FAQ). Every option cross-table: [`docs/info/options-reference.md`](info/options-reference.md).
+
 ### Link Saturation (SAR, AHV+PC, dump-only, OOM-safe)
 
 ```bash
@@ -321,6 +325,30 @@ Source: AHV `ahv_gateway/<host>/files/var/log/sa/sa*` (binary 10s, 56–163M) vi
 Columns (summary, 1 row/NIC): `host`, `nic`/`iface`, `time_range` + `peak_time`, `%ifutil_peak`/`%ifutil_avg` (kernel `%ifutil` else Garuda `util_comb%`), `pps_peak`/`rxpps`/`txpps`, `rxkB/txkB`, `anomaly` inline (`warning: Interface Saturation 87% (3×)`) + footer `anomalies: N (Garuda warn=80 crit=90)`. Detail (`--detail`): per-interval `timestamp`/`time`, `%ifutil`, `pps`, `rxkB/s`/`txkB/s`/`rxpck/s`/`txpck/s`/`rxcmp/s`/`txcmp/s`/`rxmcst/s` + computed `util_rx/tx/comb%` + EDEV `rxerr/txerr/rxdrop/txdrop/coll/txcarr/rxfram/rxfifo/txfifo` when present + `host_file`. `--anomalies-only` lists detector rows: `host/type/severity/iface/metric/peak/start/end/duration_min/desc`.
 
 Flags: positional `-1h` sugar + `--since/--window/--from/--range WINDOW` (`1m..30d`, `parse_window` shared with `verify fns flow`), `--host HOST[,HOST]` substring/IP (scales to 100s hosts), `--iface IFACE`, `--speed {1,10,25,40,100} Gbps` (default 1 Gbps for `util%`), `--threshold PCT` (`%ifutil or bandwidth util >= PCT`), `--anomalies-only`, `--detail`, `--limit` (default 1000 hard 5000, summary caps `showing N/M — use --host` hint), `--ahv-dump/--sar-dump/--dump` + env `OVNQL_AHV_DUMP`/`OVNQL_SAR_DUMP`. Table rendered via `render("table")`; JSON/CSV/NDJSON keep full rows + `anomalies` list.
+
+
+### TCP / Ping Loss / Latency (filtered SAR views)
+
+Filtered views over the same SAR table — same options as link saturation plus an anomaly-type filter:
+
+| Command | Shows | `--fail` variant |
+|---------|-------|------------------|
+| `show tcp loss` | `Packet Drops` + `Error Spike` + `Packet Flood` (EDEV rxdrop/txdrop/rxerr/txerr) | `show tcp loss fail` / `show tcp loss --fail` |
+| `show ping loss` | `Packet Drops` + `Error Spike` | `show ping loss fail` |
+| `show latency` | `Sudden Traffic Drop` + `Traffic Asymmetry` + `Bandwidth Saturation` + `Interface Saturation` | `show latency fail` |
+
+Examples:
+```bash
+ovnql --demo show tcp loss --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show tcp loss fail --threshold 80 --host 10.35.140.65
+ovnql --demo show ping loss --threshold 80
+ovnql --demo show latency --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show latency fail --host 10.35.140.65 --json | jq .
+```
+
+Man pages: [`docs/man/ovnql-show-tcp-loss.1`](man/ovnql-show-tcp-loss.1), [`docs/man/ovnql-show-ping-loss.1`](man/ovnql-show-ping-loss.1), [`docs/man/ovnql-show-latency.1`](man/ovnql-show-latency.1), [`docs/man/ovnql-show-latency-fail.1`](man/ovnql-show-latency-fail.1).
+
+Overshadowed threshold behavior for filtered views: `--threshold PCT` still gates `%ifutil`/bandwidth util; drop/error anomalies hide if `peak_value < PCT` when PCT≥80.
 
 OOM-safe: per-host streaming (never concat all hosts), pick 1 file/host (2 if window>6h), per-chunk `tail 3000` / detail `tail 2000/nic hard 5000`, text `header + tail 30k` + `filter_text_by_window` caps, RSS guard 900 MB, `--host` narrows before parse. Threshold uses `max(%ifutil, util_comb, util_rx, util_tx)` so `Bandwidth Saturation` 80% counts even if `%ifutil` low.
 

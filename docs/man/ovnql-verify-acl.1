@@ -1,0 +1,71 @@
+.TH OVNQL-VERIFY-ACL 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql verify acl \- dry-run ACL allow/drop for a flow between two endpoints
+.SH SYNOPSIS
+.B ovnql verify acl
+.I SRC DST
+.RI [ --proto " tcp|udp|icmp|any" ]
+.RI [ --dport " N" ]
+.RI [ --sport " N" ]
+.RI [ --from " SRC" " --to DST" ]
+.RI [ both | one-way ]
+.RI [ --sw SWITCH ]
+.br
+.B ovnql verify
+.I SRC DST
+.RI [ same options ]
+.br
+Aliases:
+.B verify acl
+.RB ", alias " verify " without acl"
+.SH DESCRIPTION
+Evaluates ACLs for a synthetic flow between two endpoints and reports whether the packet would be allowed or dropped, in both ingress directions, for IPv4 and IPv6. Endpoints may be VM names, IPs, subnets, or logical-switch names; resolution is via OVN port+address-set lookup plus IDF enrichment when available.
+.PP
+Unlike
+.B show acl
+(which lists authored ACLs),
+.B verify acl
+answers "would this packet pass?"
+.SH OPTIONS
+.TP
+.BI SRC DST " (positional, required)"
+Two endpoints. Each may be: VM name, IP (10.0.0.5), CIDR (10.0.0.0/24), or switch name. The handler resolves each via ovn_views.ports / IDF VMs.
+.RS
+.I Why:
+human-readable source/dest instead of raw OVN match strings.
+.br
+.I Example:
+.B "ovnql --demo verify acl web1 db1 --proto tcp --dport 5432"
+.br
+.B "ovnql --demo verify 10.0.1.10 10.0.2.20 --proto tcp --dport 443"
+.br
+.I Logic:
+handlers/security.py:acl() resolves via _resolve_port() -> ovn_views.ports + IDF VM cache, then _eval_one() walks port ACLs + switch ACLs in priority order matching on ip_src/dst, proto, port.
+.RE
+.TP
+.BI --proto " PROTO"
+Protocol: tcp, udp, icmp, any. Default any.
+.TP
+.BI --dport " N" "  / --port N"
+Destination port number.
+.TP
+.BI --sport " N"
+Source port number.
+.TP
+.BI --from " SRC" " --to DST"
+Alias for positional SRC DST; useful when names contain dashes that collide with flags.
+.TP
+.B both " | one-way (bare, no --)"
+Direction. Default both (evaluate SRC->DST and DST->SRC). one-way only evaluates SRC->DST.
+.TP
+.BI --sw " SWITCH"
+Pin to a logical switch when endpoint names are ambiguous.
+.SH EXAMPLES
+.nf
+ovnql --demo verify acl web1 db1 --proto tcp --dport 5432
+ovnql --demo verify 10.0.1.0/24 10.0.2.0/24 --proto tcp --dport 443 --one-way
+ovnql --demo verify acl web1 db1 --proto tcp --dport 80 --from 10.0.1.10 --to 10.0.2.20
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-port-set (1)

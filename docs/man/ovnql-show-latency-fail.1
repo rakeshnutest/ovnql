@@ -1,0 +1,33 @@
+.TH OVNQL-SHOW-LATENCY-FAIL 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show latency fail \- only failed (WARNING/CRITICAL) latency rows, with LLDP
+.SH SYNOPSIS
+.B ovnql show latency fail
+.RI [ WINDOW ]
+.RI [ --host " HOST" ]
+.RI [ --iface " IFACE" ]
+.RI [ --threshold " PCT" ]
+.RI [ --ahv-dump " DIR" ]
+.br
+.B ovnql show latency --fail
+.RI [ same options ]
+.SH DESCRIPTION
+Failed-only variant of
+.BR ovnql-show-latency (1).
+Hides OK latency rows and shows only WARNING/CRITICAL matches among Sudden Traffic Drop, Traffic Asymmetry, Bandwidth Saturation, Interface Saturation. Adds LLDP column.
+.PP
+Both syntaxes are equivalent:
+.B show latency fail
+(bare) and
+.B show latency --fail .
+.SH HOW IT WORKS
+_filtered_saturation with fail_only=True plus _LATENCY_TYPES filtering. See latency page.
+.SH EXAMPLES
+.nf
+ovnql --demo show latency fail
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show latency fail --threshold 80
+ovnql show latency fail --host 10.35.140.65 --json | jq .
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-latency (1)

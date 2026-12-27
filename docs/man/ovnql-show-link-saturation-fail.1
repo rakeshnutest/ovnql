@@ -1,0 +1,75 @@
+.TH OVNQL-SHOW-LINK-SATURATION-FAIL 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show link saturation fail \- only failed (WARNING/CRITICAL) links from SAR, with LLDP
+.SH SYNOPSIS
+.B ovnql show link saturation fail
+.RI [ WINDOW ]
+.RI [ --host " HOST" ]
+.RI [ --iface " IFACE" ]
+.RI [ --threshold " PCT" ]
+.RI [ --ahv-dump " DIR" ]
+.br
+.B ovnql show link saturation --fail
+.RI [ same options ]
+.br
+.B ovnql --ahv-dump DIR show link saturation fail --threshold 80 --host 10.35.140.65
+.SH DESCRIPTION
+Filtered variant of
+.BR ovnql-show-link-saturation (1)
+that hides every OK row and shows only links whose status is WARNING or CRITICAL (Garuda warn 80, crit 90 for %ifutil/bandwidth, or drop/error thresholds). Adds an
+.B lldp
+column with ToR switch and port from the AHV LLDP dump (host_ovs_dump.dump_lacp).
+.PP
+Both
+.B fail
+(bare positional, no --) and
+.B --fail
+are aliases and mean the same. The bare form exists so
+.B show link saturation fail
+works without --
+as required by the CLI flag semantics: flags that do not take a value are bare; only flags that take a value use --.
+.SH OPTIONS
+All options from link saturation apply; this page only explains the fail behavior.
+.TP
+.B fail " / --fail"
+Flag-only: restrict to failed links. Adds LLDP column.
+.RS
+.I Why:
+triage in one glance: which uplinks/taps are already over threshold.
+.br
+.I Example:
+.B "ovnql show link saturation fail"
+.br
+.B "ovnql show link saturation fail --threshold 80"
+.br
+.B "ovnql show link saturation --fail --host 10.35.140.65"
+.br
+.B "ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation fail -1h"
+.br
+.I Logic:
+fail_only=True is set from a.fail / a.fail_only_arg / ctx.opts.fail / window=='fail'. _build_summary_pandas() then drops rows where status not in (WARNING, CRITICAL) and severity not in (warning, critical). LLDP is joined via _lldp_lookup(dump_dir) -> {(host_ip, iface): tor:port} and rendered as lldp column; unreachable hosts still appear with placeholder.
+.RE
+.SH HOW IT WORKS
+Same SAR pipeline as
+.BR ovnql-show-link-saturation (1)
+plus one filter:
+.RS
+.nf
+rows = _build_summary_pandas(..., fail_only=True)
+  -> _status_from_util(peak_ifutil, warn_thr, crit_thr) -> OK/WARNING/CRITICAL
+  -> keep only WARNING/CRITICAL  (and any anomaly severity warning/critical)
+  -> _lldp_lookup(dump_dir) enriches survivors with tor:port
+.fi
+.RE
+.PP
+If no links are saturated, output is empty (with a header comment showing window and threshold).
+.SH EXAMPLES
+.nf
+ovnql --demo show link saturation fail
+ovnql --demo show link saturation fail --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation fail -1h --host 10.35.140.65 --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show link saturation fail --json | jq .
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-link-saturation (1)

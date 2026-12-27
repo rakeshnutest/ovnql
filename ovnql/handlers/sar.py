@@ -961,6 +961,215 @@ def saturation(ctx, a):
         import traceback
         return {"names": ["error"], "rows": [{"error": str(e), "trace": traceback.format_exc()[:1000]}], "sql": "-- saturation error", "warnings": [], "mode":"both", "empty": "error", "record": False, "inline_regs": False}
 
+def _filtered_saturation(ctx, a, allowed_types: set | None, fail_only_default: bool = False):
+    """Shared impl for tcp loss / ping loss / latency filtered views over same SAR dump."""
+    dump_dir = _resolve_dump(ctx, a)
+    if getattr(a, "host_arg", None) and not getattr(a, "host_filter", None):
+        a.host_filter = a.host_arg
+    if getattr(a, "iface_arg", None) and not getattr(a, "iface_filter", None):
+        a.iface_filter = a.iface_arg
+    window_secs = None
+    cand = getattr(a, "since", None) or getattr(a, "window_arg", None) or getattr(a, "from_", None) or getattr(a, "range", None) or getattr(a, "window", None)
+    if cand:
+        cand = cand.strip().lstrip("-")
+        try:
+            from ..idf.cadmus import parse_window
+            window_secs = parse_window(cand)
+        except Exception:
+            import re as _re
+            _cand_raw = cand.strip()
+            if getattr(a, "window", None) == _cand_raw or getattr(a, "window", None) == ("-" + _cand_raw):
+                if _re.match(r"^\d+\.\d+\.\d+\.\d+$", _cand_raw) or (_re.match(r"^[a-zA-Z0-9_.-]+$", _cand_raw) and "." in _cand_raw) or _re.match(r"^eth\d+$|^br\d+|^tap|^vnet", _cand_raw, _re.I):
+                    if not getattr(a, "host_filter", None) and (_re.match(r"^\d+\.\d+\.\d+\.\d+$", _cand_raw) or "." in _cand_raw):
+                        a.host_filter = _cand_raw
+                        if getattr(a, "host_arg", None) and not getattr(a, "iface_filter", None):
+                            a.iface_filter = a.host_arg
+                    elif not getattr(a, "iface_filter", None):
+                        a.iface_filter = _cand_raw
+                        if getattr(a, "host_arg", None) and not getattr(a, "host_filter", None):
+                            a.host_filter = a.host_arg
+                    cand = None
+                    window_secs = None
+                else:
+                    return {"names": ["error"], "rows": [{"error": f"bad window '{_cand_raw}': use -1h, 30m, 2h, 1d etc."}], "sql": "-- window parse error", "warnings": [], "mode": "both", "empty": "bad window", "record": False, "inline_regs": False}
+            else:
+                return {"names": ["error"], "rows": [{"error": str(_cand_raw)}], "sql": "-- window parse error", "warnings": [], "mode": "both", "empty": "bad window", "record": False, "inline_regs": False}
+    limit = getattr(ctx.opts, "limit", None) if ctx and hasattr(ctx, "opts") else None
+    if limit is None:
+        limit = getattr(a, "limit", None)
+    if limit is None:
+        limit = 1000
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 1000
+    if limit > 5000:
+        limit = 5000
+    _fail_bare = getattr(a, "fail", None)
+    if _fail_bare and str(_fail_bare).lower() in ("fail", "failed", "fails", "failure"):
+        a.fail_only_arg = True
+    _ao_bare = getattr(a, "anomalies_only", None)
+    if _ao_bare and str(_ao_bare).lower() in ("anomalies-only", "anomalies", "anomaly"):
+        setattr(a, "anomalies_only", True)
+    else:
+        if getattr(a, "anomalies_only_flag", False):
+            setattr(a, "anomalies_only", True)
+    _det_bare = getattr(a, "detail", None)
+    if _det_bare and str(_det_bare).lower() in ("detail", "details", "per-interval"):
+        setattr(a, "detail", True)
+    else:
+        if getattr(a, "detail_flag", False):
+            setattr(a, "detail", True)
+    fail_only = bool(getattr(a, "fail_only_arg", False) or getattr(a, "fail", False) or getattr(a, "fail_only", False) or fail_only_default)
+    if not fail_only and ctx and hasattr(ctx, "opts"):
+        try:
+            if getattr(ctx.opts, "fail", False):
+                fail_only = True
+        except Exception:
+            pass
+    for attr in ("window", "since", "window_arg", "from_", "range"):
+        v = getattr(a, attr, None)
+        if isinstance(v, str) and v.strip().lower() in ("fail", "failed", "fails"):
+            fail_only = True
+            if attr == "window":
+                window_secs = None
+            break
+    if not _has_deps():
+        return _build_no_deps_rows(dump_dir, window_secs, getattr(a, "host_filter", None), getattr(a, "iface_filter", None), limit)
+    try:
+        out = _build_summary_pandas(dump_dir, window_secs, getattr(a, "host_filter", None), getattr(a, "iface_filter", None), limit, getattr(a, "speed", None) or "1 Gbps", getattr(a, "threshold", None), fail_only=fail_only)
+        if allowed_types is not None:
+            anomalies = [an for an in (out.get("anomalies") or []) if an.get("type") in allowed_types]
+            out["anomalies"] = anomalies
+            # also filter rows to those whose inline anomaly type matches allowed set
+            rows = out.get("rows") or []
+            filt_rows = []
+            for r in rows:
+                an = (r.get("anomaly") or "")
+                # anomaly string like "critical: Packet Drops ..."
+                hit = any(t.lower() in an.lower() for t in allowed_types) if an else False
+                # keep rows with no anomaly only when not fail_only (so latency fail still hides zeros)
+                if hit or (not fail_only and not an):
+                    filt_rows.append(r)
+                elif fail_only and hit:
+                    filt_rows.append(r)
+            # if filtering by type yields rows, use it; otherwise fall back to all rows (so empty is explicit)
+            if allowed_types and filt_rows or fail_only:
+                # for latency fail we want only failed rows of that type
+                if filt_rows:
+                    out["rows"] = filt_rows
+                elif fail_only:
+                    out["rows"] = []
+            out["sql"] = out.get("sql", "") + f" -- filtered to {','.join(sorted(allowed_types))}"
+        return out
+    except Exception as e:
+        import traceback
+        return {"names": ["error"], "rows": [{"error": str(e), "trace": traceback.format_exc()[:1000]}], "sql": "-- filtered saturation error", "warnings": [], "mode": "both", "empty": "error", "record": False, "inline_regs": False}
+
+
+# Map requested `show <X>` to SAR anomaly types (Garuda detector names)
+_TCP_LOSS_TYPES = {"Packet Drops", "Error Spike", "Packet Flood"}
+_PING_LOSS_TYPES = {"Packet Drops", "Error Spike"}
+_LATENCY_TYPES = {"Sudden Traffic Drop", "Traffic Asymmetry", "Bandwidth Saturation", "Interface Saturation"}
+
+
+@handler(
+    arg("window", nargs="?", help="time window like -1h (1m..30d); also --since -1h"),
+    arg("host_arg", nargs="?", help="host filter (same as --host; no -- needed)"),
+    arg("iface_arg", nargs="?", help="interface filter (same as --iface; no -- needed)"),
+    arg("--since", dest="since", metavar="WINDOW", help="alias for positional -1h"),
+    arg("--window", dest="window_arg", metavar="WINDOW", help="alias for --since"),
+    arg("--from", dest="from_", metavar="WINDOW", help="alias for --since"),
+    arg("--range", dest="range", metavar="RANGE", help="alias for --since"),
+    arg("--host", dest="host_filter", metavar="HOST", help="filter to one AHV host IP/hostname"),
+    arg("--iface", "--interface", dest="iface_filter", metavar="IFACE", help="filter to one interface"),
+    arg("--speed", dest="speed", metavar="SPEED", help="link speed for util%% (default 1 Gbps)"),
+    arg("--threshold", dest="threshold", type=float, metavar="PCT", help="only show where metric >= PCT"),
+    arg("fail", nargs="?", help="flag-only: only failed (critical/warning) – no -- needed; same as --fail"),
+    arg("--fail", dest="fail_only_arg", action="store_true", help="alias for bare 'fail'"),
+    arg("anomalies-only", nargs="?", help="flag-only: only anomaly rows"),
+    arg("--anomalies-only", dest="anomalies_only_flag", action="store_true", help="alias for bare 'anomalies-only'"),
+    arg("detail", nargs="?", help="flag-only: per-interval detail"),
+    arg("--detail", dest="detail_flag", action="store_true", help="alias for bare 'detail'"),
+    arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="dump dir"),
+    arg("--sar-dump", dest="sar_dump", metavar="DIR", help="alias for --ahv-dump"),
+    arg("--dump", dest="dump", metavar="DIR", help="alias for --ahv-dump"),
+)
+def tcp_loss(ctx, a):
+    """TCP loss from SAR: EDEV rxdrop/txdrop + error spikes per host/iface (AHV+PC SAR dump-only, OOM-safe)."""
+    try:
+        from ..idf.cadmus import install_local_oom_guard
+        install_local_oom_guard(900)
+    except Exception:
+        pass
+    return _filtered_saturation(ctx, a, _TCP_LOSS_TYPES)
+
+
+@handler(
+    arg("window", nargs="?", help="time window like -1h (1m..30d); also --since -1h"),
+    arg("host_arg", nargs="?", help="host filter (same as --host; no -- needed)"),
+    arg("iface_arg", nargs="?", help="interface filter (same as --iface; no -- needed)"),
+    arg("--since", dest="since", metavar="WINDOW", help="time window like -1h"),
+    arg("--window", dest="window_arg", metavar="WINDOW", help="alias for --since"),
+    arg("--from", dest="from_", metavar="WINDOW", help="alias for --since"),
+    arg("--range", dest="range", metavar="RANGE", help="alias for --since"),
+    arg("--host", dest="host_filter", metavar="HOST", help="filter to one AHV host IP/hostname"),
+    arg("--iface", "--interface", dest="iface_filter", metavar="IFACE", help="filter to one interface"),
+    arg("--speed", dest="speed", metavar="SPEED", help="link speed for util%% (default 1 Gbps)"),
+    arg("--threshold", dest="threshold", type=float, metavar="PCT", help="only show where metric >= PCT"),
+    arg("fail", nargs="?", help="flag-only: only failed (critical/warning) – no -- needed"),
+    arg("--fail", dest="fail_only_arg", action="store_true", help="alias for bare 'fail'"),
+    arg("anomalies-only", nargs="?", help="flag-only: only anomaly rows"),
+    arg("--anomalies-only", dest="anomalies_only_flag", action="store_true", help="alias for bare 'anomalies-only'"),
+    arg("detail", nargs="?", help="flag-only: per-interval detail"),
+    arg("--detail", dest="detail_flag", action="store_true", help="alias for bare 'detail'"),
+    arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="dump dir"),
+    arg("--sar-dump", dest="sar_dump", metavar="DIR", help="alias for --ahv-dump"),
+    arg("--dump", dest="dump", metavar="DIR", help="alias for --ahv-dump"),
+)
+def ping_loss(ctx, a):
+    """Ping loss from SAR: packet drops / errors per host/iface (AHV+PC SAR dump-only, OOM-safe)."""
+    try:
+        from ..idf.cadmus import install_local_oom_guard
+        install_local_oom_guard(900)
+    except Exception:
+        pass
+    return _filtered_saturation(ctx, a, _PING_LOSS_TYPES)
+
+
+@handler(
+    arg("window", nargs="?", help="time window like -1h (1m..30d); also --since -1h"),
+    arg("host_arg", nargs="?", help="host filter (same as --host; no -- needed)"),
+    arg("iface_arg", nargs="?", help="interface filter (same as --iface; no -- needed)"),
+    arg("--since", dest="since", metavar="WINDOW", help="time window like -1h"),
+    arg("--window", dest="window_arg", metavar="WINDOW", help="alias for --since"),
+    arg("--from", dest="from_", metavar="WINDOW", help="alias for --since"),
+    arg("--range", dest="range", metavar="RANGE", help="alias for --since"),
+    arg("--host", dest="host_filter", metavar="HOST", help="filter to one AHV host IP/hostname"),
+    arg("--iface", "--interface", dest="iface_filter", metavar="IFACE", help="filter to one interface"),
+    arg("--speed", dest="speed", metavar="SPEED", help="link speed for util%% (default 1 Gbps)"),
+    arg("--threshold", dest="threshold", type=float, metavar="PCT", help="only show where metric >= PCT"),
+    arg("fail", nargs="?", help="flag-only: only failed (critical/warning) – no -- needed; same as --fail; enables fail filter for latency fail"),
+    arg("--fail", dest="fail_only_arg", action="store_true", help="alias for bare 'fail'"),
+    arg("anomalies-only", nargs="?", help="flag-only: only anomaly rows"),
+    arg("--anomalies-only", dest="anomalies_only_flag", action="store_true", help="alias for bare 'anomalies-only'"),
+    arg("detail", nargs="?", help="flag-only: per-interval detail"),
+    arg("--detail", dest="detail_flag", action="store_true", help="alias for bare 'detail'"),
+    arg("--ahv-dump", dest="ahv_dump", metavar="DIR", help="dump dir"),
+    arg("--sar-dump", dest="sar_dump", metavar="DIR", help="alias for --ahv-dump"),
+    arg("--dump", dest="dump", metavar="DIR", help="alias for --ahv-dump"),
+)
+def latency(ctx, a):
+    """Latency from SAR: asymmetry + sudden drop per host/iface (AHV+PC SAR dump-only, OOM-safe; use `fail` for critical/warning only)."""
+    try:
+        from ..idf.cadmus import install_local_oom_guard
+        install_local_oom_guard(900)
+    except Exception:
+        pass
+    # `show latency fail` is routed here with window='fail' – _filtered_saturation handles it
+    return _filtered_saturation(ctx, a, _LATENCY_TYPES)
+
+
 # alias for forest leaf name "link" if someone does `show link`
 def link(ctx, a):
     return saturation(ctx, a)

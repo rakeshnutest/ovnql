@@ -1,0 +1,97 @@
+.TH OVNQL-SHOW-PORT-SET 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show port_set \- port-sets (Flex MD5 vs App uuid5, expected vs atlas, pass/fail)
+.SH SYNOPSIS
+.B ovnql show port_set
+.RI [ NAME|UUID|port_<uuid> ]
+.RI [ --fail ]
+.RI [ --prompt ]
+.br
+.B ovnql show port_sets
+.RI ... " (alias)"
+.SH DESCRIPTION
+Inspects OVN port_sets as calculated vs atlas-reported NICs. Without NAME it lists all port_sets with pass/fail verdict; with NAME/UUID/port_<uuid>/short-prefix it drills into that port_set or into every port_set where that port's NIC is a member.
+.PP
+Two provenance families:
+.RS
+.nf
+Flex policies: FLEX MD5(Salus+unique_uuid+body) with vlan/global-scope unique-id
+App policies:  uuid5(unique_uuid, body)
+.fi
+.RE
+Each combination is labeled \fB[FLEX -> FLEX: MD5(...)]\fR vs \fB[APP -> APP: uuid5(...)]\fR and compared to atlas NICs. PolicyDB CT_Mapping (label + rule_uuid) is shown alongside when present.
+.SH OPTIONS
+.TP
+.BI NAME|UUID|port_<uuid> " (positional, optional)"
+Port_set UUID/name/short-prefix or port_<uuid> (plain uuid / short prefix also accepted). If omitted: list all port_sets.
+.RS
+.I Why:
+drill from overview to one failing set or one suspect port.
+.br
+.I Example:
+.B "ovnql --demo show port_set"
+.br
+.B "ovnql --demo show port_set abc12345"
+.br
+.B "ovnql --demo show port_set port_3f4a9c12-..."
+.br
+.I Logic:
+handlers/portset.py verify_port_set() + verify_portsets.collect_all_port_sets(); _build_eg_map() + fetch_unique_uuids() supply unique_uuid per policy; generate_port_set_id() hashes per provenance; engine compares expected vs atlas nics.
+.RE
+.TP
+.B --fail
+Only show failed port_sets (verdict FAIL). Also honored via global --fail.
+.RS
+.I Why:
+focus on broken sets.
+.br
+.I Example:
+.B "ovnql --demo show port_set --fail"
+.br
+.I Logic:
+filters to rows where expected set != atlas set (or missing/extra NICs); same predicate as verify port_set fail view.
+.RE
+.TP
+.B --prompt
+Include hash function / copy-paste snippets for LLM (also via global --prompt). Shows the exact MD5/uuid5 function and per-combination hash snippet.
+.RS
+.I Why:
+reproduce the hash outside ovnql or paste into an LLM prompt.
+.br
+.I Example:
+.B "ovnql --demo show port_set --fail --prompt"
+or with port:
+.B "ovnql --demo show port_set port_abc123 --prompt"
+.br
+.I Logic:
+adds a header block with the hash function source plus one snippet per combination: \fBMD5(salus + unique_uuid + body)\fR or \fBuuid5(unique_uuid, body)\fR with concrete values.
+.RE
+.PP
+Global flags that also apply:
+.B --mode both|nb|sb,
+.B --format table|json|csv|ndjson,
+.B --fields/--match/--sort/--limit/--wide,
+.B --show-sql.
+IDF snapshot auto-loaded via cli._snapshot_idf_data() for VM-name enrichment when available.
+.SH OUTPUT
+Table: port_set UUID/name, expected count vs atlas count, verdict PASS/FAIL, provenance tag, missing/extra NICs. Detail view: per-combination expected set, atlas set, diff, optional policydb Summary (label, rule_name, direction).
+.SH EXAMPLES
+.nf
+# All port_sets overview
+ovnql --demo show port_set
+
+# Only failed ones
+ovnql --demo show port_set --fail
+
+# Failed with LLM hash snippets
+ovnql --demo show port_set --fail --prompt
+
+# Drill into one port's memberships
+ovnql --demo show port_set port_3f4a9c12-abcd-...
+
+# JSON for scripting
+ovnql --demo show port_set --fail --format json | jq '.[] | select(.verdict=="FAIL")'
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-verify-acl (1)

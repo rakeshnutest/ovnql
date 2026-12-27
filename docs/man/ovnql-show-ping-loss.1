@@ -1,0 +1,49 @@
+.TH OVNQL-SHOW-PING-LOSS 1 "2026-12-27" "ovnql 0.1.0" "User Commands"
+.SH NAME
+ovnql show ping loss \- ping/ICMP loss evidence from SAR drops/errors per host/iface
+.SH SYNOPSIS
+.B ovnql show ping loss
+.RI [ WINDOW ]
+.RI [ HOST ]
+.RI [ IFACE ]
+.RI [ fail ]
+.RI [ --threshold " PCT" ]
+.RI [ OPTIONS ]
+.br
+.B ovnql --ahv-dump DIR show ping loss -1h --host 10.35.140.65 --fail
+.SH DESCRIPTION
+Filtered SAR view for ping loss: Packet Drops and Error Spike as seen in SAR EDEV rxdrop/s, txdrop/s, rxerr/s, txerr/s. Same table as link saturation filtered to ping-loss-relevant anomaly types.
+.PP
+Use when "ping loss" or ICMP loss is reported between hosts; the command points at the host/interface whose kernel counters show the loss.
+.SH OPTIONS
+All options mirror
+.BR ovnql-show-tcp-loss (1)
+and
+.BR ovnql-show-link-saturation (1)
+— see those pages for per-option Why/Example/Logic. This page only notes the type mapping.
+.TP
+.B fail " / --fail"
+Only failed (WARNING/CRITICAL) ping-loss rows.
+.SH HOW IT WORKS
+.RS
+.nf
+show ping loss = _filtered_saturation(allowed_types=_PING_LOSS_TYPES)
+
+_PING_LOSS_TYPES = {"Packet Drops", "Error Spike"}
+  -> same pipeline as tcp loss, but without Packet Flood
+  -> if a NIC has only Packet Flood or Asymmetry anomalies it is hidden
+.fi
+.RE
+.PP
+Threshold semantics identical to tcp loss (percent thresholds for %ifutil/bandwidth, absolute pps for drops/errors).
+.SH EXAMPLES
+.nf
+ovnql --demo show ping loss
+ovnql --demo show ping loss --threshold 80
+ovnql --ahv-dump /home/nutanix/pc_dump_mini show ping loss fail --threshold 80
+ovnql show ping loss -1h --host 10.35.140.65 --fail --json | jq .
+.fi
+.SH SEE ALSO
+.BR ovnql (1),
+.BR ovnql-show-tcp-loss (1),
+.BR ovnql-show-latency (1)

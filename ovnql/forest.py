@@ -99,6 +99,14 @@ FOREST = {
             "saturation": Leaf("sar:saturation", "alias of link saturation"),
         },
         "saturation": Leaf("sar:saturation", "alias of link saturation (SAR ifutil)"),
+        # SAR filtered views – same dump, filtered anomaly types (OOM-safe, --host/--iface/--threshold/--fail)
+        "tcp": {
+            "loss": Leaf("sar:tcp_loss", "TCP retrans/loss from SAR EDEV drops: rxdrop/s + txdrop/s per host/iface, -1h/--host/--iface/--threshold/--fail (AHV+PC SAR dump-only, OOM-safe)"),
+        },
+        "ping": {
+            "loss": Leaf("sar:ping_loss", "ping loss from SAR drops: rxdrop/s/txdrop/s + rxerr/txerr per host/iface, -1h/--host/--iface/--threshold/--fail (AHV+PC SAR dump-only, OOM-safe)"),
+        },
+        "latency": Leaf("sar:latency", "latency from SAR asymmetry + sudden drop per host/iface, -1h/--host/--iface/--threshold/--fail (AHV+PC SAR dump-only, OOM-safe)"),
         # OVN-IC
         "az": Leaf("ic:az", "OVN-IC availability zones, gateways, ports and routes", "sb", ic="ic:az"),
         "gateways": Leaf("ic:gateways", "OVN-IC gateways, availability zones and tunnel endpoints", "sb", ic="ic:gateways"),
