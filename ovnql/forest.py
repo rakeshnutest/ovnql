@@ -113,6 +113,16 @@ FOREST = {
         # system
         "port_set": Leaf("portset:portset", "port-sets: how calculated (Flex MD5 vs App uuid5), expected vs atlas nics, pass/fail (try --fail, --prompt)", ic="same"),
         "port_sets": Leaf("portset:portset", "port-sets: how calculated (Flex MD5 vs App uuid5), expected vs atlas nics, pass/fail (try --fail, --prompt)", ic="same"),
+        "rule": {
+            "": Leaf("rule:show_rule", "show one rule + its OVN ACL match (IDF-first) – per-rule PASS/FAIL with priority/extra/system; try --failed --detail or --log-dir /tmp/rule_match_logs", ic="same"),
+            "logging": Leaf("rule:show_rule_logging", "show rule matching logs from --log-dir (default /tmp/rule_match_logs) – all PASS with OVN match (try --failed, --summary, --jsonl)", ic="same"),
+            "failed": Leaf("rule:show_rule_failed", "show failed rule logs from --log-dir (default /tmp/rule_match_logs) – FAIL only (try --jsonl)", ic="same"),
+        },
+        "rules": {
+            "": Leaf("rule:show_rule", "alias of show rule", ic="same"),
+            "logging": Leaf("rule:show_rule_logging", "alias of show rule logging", ic="same"),
+            "failed": Leaf("rule:show_rule_failed", "alias of show rule failed", ic="same"),
+        },
         "config": Leaf("system:config", "NB_Global and SB_Global settings", ic="ic:config"),
         "sync": Leaf("system:sync", "how far northd and each chassis have caught up", ic="ic:sync"),
         "drift": Leaf("system:drift", "problems: unbound ports, dangling refs, dead SFC", ic="ic:drift"),
@@ -201,7 +211,7 @@ if "groups" not in FOREST["show"]:
     # also keep address_groups/entity_groups reachable via show groups -- operator can use full name
 
 
-ALIASES = {"sh": "show", "discovered": "discovered_flows", "observed": "observed_flows", "check": "verify", "test": "verify", "acl-check": "verify", "verify-acl": "verify",
+ALIASES = {"sh": "show", "rul": "rule", "discovered": "discovered_flows", "observed": "observed_flows", "check": "verify", "test": "verify", "acl-check": "verify", "verify-acl": "verify",
            "rc": "route-chassis", "phys": "physical-switches", "switches": "sw", "switch": "sw",
            "vpcs": "vpc", "subnets": "subnet",
            "transit-switches": "sw", "transit-switch": "sw", "ts": "sw",

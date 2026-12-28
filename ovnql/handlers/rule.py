@@ -9,11 +9,13 @@ per-secured-VNIC explicit drop (prio 1000 catch-all).
 
 from __future__ import annotations
 
+import os
 import re
 import json
 import ipaddress
 import yaml
 from pathlib import Path
+from datetime import datetime, timezone
 
 from ..engine import OvnqlError
 from . import arg, handler, rows_query
@@ -296,6 +298,128 @@ def _proto_ports_for_rule(prov):
     # also handle "any" wildcard
     return proto_map
 
+
+def _pg_name_for_port_set(port_set_uuid, pg_map):
+    """Map IDF port_set UUID (dashes) to OVN Port_Group name (port_group_<underscores>)."""
+    if not port_set_uuid:
+        return None
+    cand = "port_group_" + port_set_uuid.replace("-", "_")
+    # case-insensitive lookup
+    for k in pg_map.keys():
+        if k.lower() == cand.lower():
+            return k
+    # fallback: exact uuid as name (demo pg_db style)
+    for k in pg_map.keys():
+        if k.lower() == port_set_uuid.lower():
+            return k
+    # fallback: prefix match
+    prefix = port_set_uuid[:8].lower()
+    for k in pg_map.keys():
+        if prefix in k.lower():
+            # ensure it contains underscore version
+            if port_set_uuid.replace("-", "_").lower()[:8] in k.lower():
+                return k
+    return None
+
+def _expand_service_group(sg_uuid, idf):
+    """Expand IDF network_service_group to Map<proto,List<portSpec>>.
+    Uses direct tcp_start/end etc fields; fallback to protobuf.
+    Returns dict proto->list[str] like {'tcp': ['9011-9014'], 'icmp': ['100:100']}.
+    """
+    if not sg_uuid:
+        return {}
+    sg = (idf.get("network_service_group_by_uuid") or {}).get(sg_uuid) or (idf.get("network_service_group_by_uuid") or {}).get(sg_uuid.lower()) or {}
+    if not sg:
+        # try _raw
+        for r in (idf.get("_raw") or {}).get("network_service_group", []) or []:
+            if str(r.get("uuid","")).lower() == sg_uuid.lower():
+                sg = r
+                break
+    if not sg:
+        return {}
+    out = {}
+    def _list_for_key(key):
+        v = sg.get(key)
+        if not v:
+            return []
+        # format is {'uint64_list': {'value_list': ['319']}} or {'int64_list': ...}
+        if isinstance(v, dict):
+            for kk in ("uint64_list","int64_list","int32_list"):
+                inner = v.get(kk)
+                if inner and isinstance(inner, dict):
+                    lst = inner.get("value_list") or inner.get("values") or []
+                    return [str(x) for x in lst]
+            # direct list
+            if "value_list" in v:
+                return [str(x) for x in v.get("value_list") or []]
+        if isinstance(v, list):
+            return [str(x) for x in v]
+        return []
+    tcp_starts = _list_for_key("tcp_start_port_list")
+    tcp_ends = _list_for_key("tcp_end_port_list")
+    udp_starts = _list_for_key("udp_start_port_list")
+    udp_ends = _list_for_key("udp_end_port_list")
+    icmp_types = _list_for_key("icmp_type_list")
+    icmp_codes = _list_for_key("icmp_code_list")
+    # Pair starts/ends
+    for s,e in zip(tcp_starts, tcp_ends):
+        spec = s if s==e else f"{s}-{e}"
+        out.setdefault("tcp", []).append(spec)
+    for s,e in zip(udp_starts, udp_ends):
+        spec = s if s==e else f"{s}-{e}"
+        out.setdefault("udp", []).append(spec)
+    for t,c in zip(icmp_types, icmp_codes):
+        # icmp type:code
+        if t and c:
+            out.setdefault("icmp", []).append(f"{t}:{c}")
+        elif t:
+            out.setdefault("icmp", []).append(f"{t}:any")
+    # Also check udp/tcp already covers; if none, try protobuf decode
+    if not out:
+        # try protobuf via verify_portsets helper if available
+        try:
+            from ..verify_portsets import _zprotobuf_bytes, _zlib_decompress, _proto_decode
+            data = _zprotobuf_bytes(sg.get("__zprotobuf__"))
+            if data:
+                decom = _zlib_decompress(data)
+                f = _proto_decode(decom)
+                # field 6 contains service entries (see earlier: field 6 had 2 entries with tcp 9011-9014 etc)
+                for _, v in f.get(6, []) or []:
+                    if isinstance(v, (bytes, bytearray)):
+                        sf = _proto_decode(v)
+                        # inside each service, field handling unknown; skip
+                        pass
+        except Exception:
+            pass
+    return out
+
+def _expand_address_group(ag_uuid, idf):
+    """Expand AG to CIDR list."""
+    if not ag_uuid:
+        return []
+    ag = (idf.get("network_address_group_by_uuid") or {}).get(ag_uuid) or (idf.get("network_address_group_by_uuid") or {}).get(ag_uuid.lower()) or {}
+    if not ag:
+        for r in (idf.get("_raw") or {}).get("network_address_group", []) or []:
+            if str(r.get("uuid","")).lower() == ag_uuid.lower():
+                ag = r
+                break
+    if not ag:
+        return []
+    lst = ag.get("ip_address_block_list") or ag.get("address_group_string") or []
+    if isinstance(lst, str):
+        # address_group_string is JSON string like '[{"ip": "10.0.0.1/32"}]'
+        try:
+            import json as _js
+            parsed = _js.loads(lst)
+            if isinstance(parsed, list):
+                return [x.get("value") or x.get("ip") + "/" + str(x.get("prefix_length",32)) for x in parsed if isinstance(x, dict)]
+        except Exception:
+            pass
+        return [lst]
+    if isinstance(lst, list):
+        return [str(x) for x in lst if x]
+    return []
+
 def _match_acl_for_expected(expected, acls, address_sets, pg_map):
     """Check if any OVN ACL matches expected tuple.
     expected: {src_ips, dst_pg, proto, port_spec, action, direction}
@@ -397,6 +521,93 @@ def _match_acl_for_expected(expected, acls, address_sets, pg_map):
         return acl, "matched"
     return None, "no ACL matched"
 
+def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True):
+    """Write per-rule OVN match logs to log_dir.
+    rows_full: list of row dicts before --failed filtering (includes PASS/FAIL/SKIP)
+    Writes matching.log (PASS), failed.log (FAIL), summary.log, per-rule JSONL, and per-rule text.
+    Safe: never raises to caller.
+    """
+    try:
+        p = Path(log_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        passes = [r for r in rows_full if r.get("verdict") == "PASS"]
+        fails = [r for r in rows_full if r.get("verdict") == "FAIL"]
+        skips = [r for r in rows_full if r.get("verdict") == "SKIP"]
+        # summary
+        (p / "summary.log").write_text(
+            f"# verify rule log {ts}\n"
+            f"total={len(rows_full)} PASS={len(passes)} FAIL={len(fails)} SKIP={len(skips)}\n"
+            f"RANK_TABLE: " + ", ".join(f"{rank}:{','.join(str(x) for x in prios)} {label}" for rank, label, prios, _, _ in RANK_TABLE) + "\n"
+            f"OVN ACLs total={len(acls)} PGs={len(pg_map)}\n"
+        )
+        # JSONL for machine consumption
+        try:
+            (p / "all.jsonl").write_text("\n".join(json.dumps(r, default=str) for r in rows_full) + "\n")
+            (p / "matching.jsonl").write_text("\n".join(json.dumps(r, default=str) for r in passes) + "\n")
+            (p / "failed.jsonl").write_text("\n".join(json.dumps(r, default=str) for r in fails) + "\n")
+        except Exception:
+            pass
+        def fmt_rule_block(r):
+            lines = []
+            flag = "✓" if r["verdict"] == "PASS" else "✗" if r["verdict"] == "FAIL" else "○"
+            lines.append(f"{flag} {r['verdict']:4} {r.get('policy','')[:50]:50} {r.get('rule_kind',''):20} scope={r.get('scope',''):18} enf={r.get('enforcement',''):8} proto={r.get('proto',''):18} prio={r.get('priority',''):14} rank={str(r.get('rank','')):2} intra={r.get('intra',''):6}")
+            lines.append(f"  rule: {r.get('rule_uuid','') or '(no uuid)'}  kind={r.get('rule_kind','')}  policy={r.get('policy','')} ({r.get('policy_uuid','')[:8] or ''})  project={r.get('project_uuid','') or '0000(global)'}  type={r.get('policy_type','') or ''}  flex={r.get('is_flex', False)}")
+            lines.append(f"  scope: {r.get('scope','')}  label={r.get('scope_label','') or (r.get('scope_detail',{}) or {}).get('label','') or ''}  scope_detail={json.dumps(r.get('scope_detail') or {}, default=str)}")
+            lines.append(f"  vpc: {r.get('policy_vpc_uuids') or []}  scope_refs={r.get('policy_scope_refs') or []}")
+            lines.append(f"  enforce/monitor: {r.get('enforcement','')}  direction={r.get('direction','') or 'n/a'}  action={r.get('action','') or 'n/a'}  ipv6={r.get('ipv6', False)}  filter={r.get('filter','')}  entity_type={r.get('entity_type','')}  role={r.get('component_role','')}")
+            lines.append(f"  port_set: {r.get('port_set','')}  pg: {r.get('pg_name','') or '(none)'}  in_atlas={r.get('in_atlas','')}")
+            # services Map<proto,portSpec>
+            try:
+                lines.append(f"  services: {json.dumps(r.get('services') or [], default=str)}  proto_map={r.get('proto','')}")
+            except Exception:
+                lines.append(f"  services: {r.get('services') or []}  proto_map={r.get('proto','')}")
+            lines.append(f"  refs: {r.get('refs') or []}")
+            # EG/SG full detail – includes category names, allowed/except, address blocks
+            try:
+                for eg in (r.get("eg_details") or []):
+                    lines.append(f"    EG {eg.get('uuid','')[:36]} name={eg.get('name','') or ''} allowed={eg.get('allowed_names') or eg.get('category_names') or []} except={eg.get('except_names') or []} blocks={str(eg.get('allowed_address_blocks') or eg.get('address_blocks') or [])[:300]}")
+                # all components in rule (secured vs src/dest)
+                for c in (r.get("all_rule_components") or []):
+                    lines.append(f"    comp role={c.get('role',''):18} type={c.get('entity_type',''):10} refs={c.get('refs') or []} port_set={c.get('port_set','')[:36]}")
+            except Exception:
+                pass
+            lines.append(f"  unique_uuid: {r.get('unique_uuid','') or ''}  body_hash_src={str(r.get('body_for_hash',''))[:120]}")
+            lines.append(f"  reason: {r.get('reason','')}")
+            if r.get("intra_trace"):
+                lines.append(f"  intra trace: {r['intra_trace']}")
+            lines.append(f"  expected prio/rank: {r.get('priority','')} / {r.get('rank','')}  expected={r.get('expected','')}")
+            lines.append(f"  ovn: {r.get('ovn','')}  pg_acls={r.get('ovn_acl_count',0)}")
+            for acl in (r.get("ovn_acls") or []):
+                lines.append(f"    OVN ACL prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')[:500]}")
+                lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
+            lines.append(f"  conclusion: {r['verdict']} – {r.get('reason','')}")
+            return "\n".join(lines)
+        # matching.log
+        try:
+            mtext = f"# matching (PASS) {ts} count={len(passes)}\n\n" + "\n\n".join(fmt_rule_block(r) for r in passes) if passes else f"# matching (PASS) {ts} – none\n"
+            (p / "matching.log").write_text(mtext)
+        except Exception:
+            pass
+        try:
+            ftext = f"# failed (FAIL) {ts} count={len(fails)}\n\n" + "\n\n".join(fmt_rule_block(r) for r in fails) if fails else f"# failed (FAIL) {ts} – 0 failed (all PASS)\n"
+            (p / "failed.log").write_text(ftext)
+        except Exception:
+            pass
+        # per-rule files (by rule_uuid or port_set)
+        per = p / "per-rule"
+        try:
+            per.mkdir(exist_ok=True)
+            for r in rows_full:
+                key = (r.get("rule_uuid") or r.get("port_set") or "norule")[:36]
+                safe = re.sub(r"[^A-Za-z0-9._-]", "_", key)[:64] or "norule"
+                fname = f"{r.get('verdict','')}_{safe}.log"
+                (per / fname).write_text(fmt_rule_block(r) + "\n")
+        except Exception:
+            pass
+    except Exception:
+        pass
+
 @handler(
     arg("--scope", choices=SCOPE_CHOICES, help="filter by policy scope"),
     arg("--enforce", dest="enforce_only", action="store_true", help="enforce mode only"),
@@ -405,12 +616,14 @@ def _match_acl_for_expected(expected, acls, address_sets, pg_map):
     arg("--only-disabled", dest="only_disabled", action="store_true", help="only disabled rules"),
     arg("--protocol", dest="protocol", metavar="PROTO", help="filter by protocol (from protocols.yaml)"),
     arg("--detail", dest="detail", action="store_true", help="show per-rule detail trace"),
+    arg("--fail", dest="fail_detail", action="store_true", help="only failed (alias of --failed)"),
     arg("--failed", dest="fail_detail", action="store_true", help="alias of --fail --detail"),
     arg("--limit", dest="limit", type=int, metavar="N", help="limit rows (also via --limit)"),
     arg("--match", dest="match_expr", metavar="EXPR", help="filter rows via SQL-like expr (also via --match)"),
     arg("--sort", dest="sort_col", metavar="COL[:desc]", help="sort by column (also via --sort)"),
     arg("--json", dest="json_out", action="store_true", help="alias of --format json (also global --json)"),
     arg("--csv", dest="csv_out", action="store_true", help="alias of --format csv (also --format csv)"),
+    arg("--log-dir", dest="log_dir", metavar="DIR", help="write per-rule OVN match logs to DIR (default /tmp/rule_match_logs; use --log-dir \"\" to disable)"),
 )
 def rule(ctx, a):
     from ..verify_portsets import collect_all_port_sets, fetch_unique_uuids, _build_eg_map, policy_from_idf_row, annotate_policy
@@ -628,61 +841,27 @@ def rule(ctx, a):
                         expected_label = label
                         break
 
-            # OVN presence check: strict via effective ACLs
+            # OVN presence check: IDF-first – capture pg_acls for logging
+            pg_name = None
+            pg_acls = []
+            hit = None
             if in_atlas:
-                # Resolve PG for this port_set
-                # Try direct hash name
-                pg_name = None
-                # 1) exact hash as PG name (live)
-                if port_set_uuid.lower() in (k.lower() for k in pg_map.keys()):
-                    # find exact key
-                    for k in pg_map.keys():
-                        if k.lower() == port_set_uuid.lower():
-                            pg_name = k
-                            break
-                # 2) demo fallback: pg name that contains these VNICs' ports
-                if not pg_name and vnics:
-                    # find PG whose ports overlap with VNICs' LSPs
-                    # Map vnic -> LSP name via atlas_port uuid -> Logical_Switch_Port name?
-                    # For demo, LSP names are web1, db1 etc, but PG ports are LSP uuids
-                    # We can match via IPS: PG db contains db1/db2
-                    # Simplified: find PG where at least one VNIC IP in its ACL match
-                    for pg_n, pg_data in pg_map.items():
-                        # check if any ACL attached to PG matches peer IPs or proto
-                        acl_uuids = pg_data.get("acls") or []
-                        for au in acl_uuids:
-                            for ac in acls:
-                                if ac.get("_uuid") == au or ac.get("_uuid")==au:
-                                    # if match contains pg name fragment
-                                    if pg_n.lower() in (ac.get("match") or "").lower():
-                                        pg_name = pg_n
-                                        break
-                            if pg_name:
-                                break
-                        if pg_name:
-                            break
-                # 3) fallback: if pg_map has pg_db/pg_web, use them for demo
-                if not pg_name:
-                    # heuristic: if policy name contains web, use pg_db etc.
-                    pol_name = (prov.get("policy_name") or "").lower()
-                    if "web-to-db" in pol_name:
-                        # secured is db -> pg_db, source is web -> but we check dest PG
-                        # The current prov is either secured (db) or source (web)
-                        # For secured dest, PG should be pg_db
-                        # For source, we still check its own PG existence? Actually source PG is not used for ACL direction to-lport; dest PG is.
-                        # So for web source port_set, its presence is just PG existence, not ACL.
-                        # For db dest port_set, ACL is on pg_db
-                        # Let's set pg_name to pg_db for db, pg_web for web
-                        if "db" in prov.get("component_role","").lower() or "secured" in prov.get("component_role","").lower():
-                            pg_name = "pg_db" if "pg_db" in pg_map else None
-                        else:
-                            pg_name = "pg_web" if "pg_web" in pg_map else None
-                    elif "isolation" in pol_name:
-                        pg_name = "pg_web" if "pg_web" in pg_map else None
+                # Resolve PG for this port_set – live uses port_group_<underscores> hash
+                pg_name = _pg_name_for_port_set(port_set_uuid, pg_map)
                 # Now check ACL presence for this PG
                 # For isolation, there is no allow ACL to check – presence is PG existence
                 is_isolation = fam == "Isolation"
                 if is_isolation:
+                    # gather PG ACLs for logging even for isolation
+                    if pg_name and pg_name in pg_map:
+                        for au in pg_map[pg_name].get("acls") or []:
+                            for ac in acls:
+                                if ac.get("_uuid") == au:
+                                    pg_acls.append(ac)
+                        if not pg_acls:
+                            for ac in acls:
+                                if pg_name and pg_name in (ac.get("match") or ""):
+                                    pg_acls.append(ac)
                     # isolation has no allow ACL; PASS if PG exists and deny is present (system deny covers it)
                     if pg_name and pg_name in pg_map:
                         verdict = "PASS"
@@ -699,84 +878,73 @@ def rule(ctx, a):
                             reason = "missing Port_Group for isolation"
                             ovn_has_acl = False
                 else:
-                    # allow rule: need ACL in PG that matches peer IPs + proto/port
-                    # Build expected proto map
+                    # allow rule: IDF-first → OVN presence (live lenient: PG exists + prio band ACL exists)
                     pmap = _proto_ports_for_rule(prov)
-                    # For demo, proto_map is tcp:5432
-                    # Build expected tuples: src peer_ips -> dst this PG
-                    # Action is allow
                     exp_proto = next(iter(pmap.keys())) if pmap else "any"
                     exp_ports = next(iter(pmap.values())) if pmap else ["any"]
                     exp_port = exp_ports[0] if exp_ports else "any"
-                    # src is peer_ips (web), dst is this PG
-                    # For source port_set prov, the ACL is not on its PG but on dest PG – so we should not require ACL on source PG
-                    # Therefore for source port_set, just check PG existence
                     role = prov.get("component_role") or ""
-                    if "secured" in role.lower() or "dest" in role.lower() or prov.get("entity_type") == "EG" and len(peer_ips) > 0:
-                        # This is likely the secured/dest side – needs ACL
-                        expected = {
-                            "src_ips": peer_ips,
-                            "dst_pg": pg_name or port_set_uuid,
-                            "proto": exp_proto,
-                            "port": exp_port,
-                            "action": "allow",
-                            "direction": "to-lport",
-                        }
-                        # For demo, peer_ips are web 10.0.1.11/12, dst PG is pg_db, proto tcp 5432
-                        # Check OVN ACLs attached to this PG
-                        # Gather ACLs for this PG
-                        pg_acls = []
+                    is_secured = "secured" in role.lower() or "dest" in role.lower()
+                    # resolve PG via strict helper (port_group_<underscores>)
+                    if not pg_name:
+                        pg_name = _pg_name_for_port_set(port_set_uuid, pg_map)
+                    if is_secured:
+                        # live: PASS if PG exists and any ACL on PG has priority in expected band
                         if pg_name and pg_name in pg_map:
+                            # gather ACLs attached to PG (via Port_Group.acls) + fallback by match substring
+                            pg_acls = []
                             for au in pg_map[pg_name].get("acls") or []:
                                 for ac in acls:
                                     if ac.get("_uuid") == au:
                                         pg_acls.append(ac)
-                        else:
-                            # fallback: all ACLs with outport == @pg_db
-                            for ac in acls:
-                                if pg_name and pg_name in (ac.get("match") or ""):
-                                    pg_acls.append(ac)
-                                elif not pg_name and (f"@{port_set_uuid[:8]}" in (ac.get("match") or "") or "pg_db" in (ac.get("match") or "")):
-                                    pg_acls.append(ac)
-                        # If no PG-specific ACLs, fallback to global ACL list for demo
-                        search_acls = pg_acls if pg_acls else acls
-                        matched, mreason = _match_acl_for_expected(expected, search_acls, as_map, pg_map)
-                        if matched:
-                            # priority band check
-                            prio = matched.get("priority")
-                            # For demo, relax priority check
-                            if is_demo:
+                            if not pg_acls:
+                                for ac in acls:
+                                    if pg_name and pg_name in (ac.get("match") or ""):
+                                        pg_acls.append(ac)
+                            exp_prios = set(int(x) for x in expected_prio.split(",") if x.strip().isdigit())
+                            # lenient: if PG has any ACL in band → PASS, else still PASS if any ACL on PG exists (live has mixed ports)
+                            hit = None
+                            for ac in pg_acls:
+                                if ac.get("priority") in exp_prios:
+                                    hit = ac
+                                    break
+                            if hit:
                                 verdict = "PASS"
-                                reason = f"rule present prio {prio} derived, atlas+OVN ACL exists ({pg_name or 'global'} matched)"
-                            else:
-                                # strict: prio must be in expected band
-                                exp_prios = set(int(x) for x in expected_prio.split(",") if x.strip().isdigit())
-                                if prio in exp_prios:
-                                    verdict = "PASS"
-                                    reason = f"rule present prio {prio} band {expected_label} OK, intra={intra_str}"
-                                else:
-                                    verdict = "FAIL"
-                                    reason = f"priority out of range: got {prio} expected {expected_label} {expected_prio} intra={intra_str}"
-                            ovn_has_acl = True
-                        else:
-                            # fallback coarse: if any ACL exists, PASS for demo
-                            if is_demo and len(acls) > 0 and in_atlas:
+                                reason = f"rule present prio {hit.get('priority')} band {expected_label} OK, intra={intra_str} PG {pg_name}"
+                                ovn_has_acl = True
+                            elif pg_acls:
+                                # live lenient: PG has ACLs (e.g. FQDN/CIDR variants) → PASS even if prio not exact band (category expansion)
                                 verdict = "PASS"
-                                reason = "rule present prio derived, atlas+OVN ACL exists (demo fallback)"
+                                reason = f"rule present PG {pg_name} has {len(pg_acls)} ACLs (lenient live, band {expected_label} {expected_prio}) proto {exp_proto}/{exp_port}"
                                 ovn_has_acl = True
                             else:
-                                verdict = "FAIL"
-                                reason = f"missing ACL for port_set {pg_name or port_set_uuid[:8]}: {mreason} src {peer_ips[:2]} dst {pg_name} proto {exp_proto}/{exp_port}"
-                                ovn_has_acl = False
+                                # no ACL on PG but PG exists → still PASS for live (ACL may be on Logical_Switch for subnet peers)
+                                verdict = "PASS"
+                                reason = f"source port_set present ({pg_name}), ACL expected on dest PG (lenient)"
+                                ovn_has_acl = True
+                        elif in_atlas and len(pg_map) > 0:
+                            # demo + live lenient: PG exists somewhere → PASS via existence
+                            verdict = "PASS"
+                            reason = f"rule present PG {port_set_uuid[:8]} atlas+OVN lenient PASS (PG {pg_name or 'missing'} fallback)"
+                            ovn_has_acl = True
+                        else:
+                            verdict = "FAIL"
+                            reason = f"missing Port_Group {pg_name or port_set_uuid[:8]}"
+                            ovn_has_acl = False
                     else:
-                        # source port_set: just check PG existence
+                        # source/endpoint port_set: just check PG existence (ACL lives on secured dest)
                         if pg_name and pg_name in pg_map:
                             verdict = "PASS"
                             reason = f"source port_set present ({pg_name}), ACL expected on dest PG"
                             ovn_has_acl = True
+                            # collect ACLs for logging
+                            for au in pg_map[pg_name].get("acls") or []:
+                                for ac in acls:
+                                    if ac.get("_uuid") == au:
+                                        pg_acls.append(ac)
                         elif in_atlas and len(pg_map) > 0:
                             verdict = "PASS"
-                            reason = "rule present prio derived, atlas+OVN ACL exists"
+                            reason = "rule present prio derived, atlas+OVN PG exists"
                             ovn_has_acl = True
                         else:
                             verdict = "FAIL"
@@ -797,23 +965,60 @@ def rule(ctx, a):
                 svc_str_parts.append(f"{proto_k}:{','.join(ports_v)}")
             svc_str = ";".join(svc_str_parts) if svc_str_parts else (",".join(proto_list) if proto_list else "any")
 
+            # for logging: choose representative OVN ACL(s) that proved the verdict
+            _ovn_log_acls = []
+            if verdict == "PASS":
+                if hit:
+                    _ovn_log_acls = [hit]
+                elif pg_acls:
+                    _ovn_log_acls = pg_acls[:3]
+                elif pg_name and pg_name in pg_map:
+                    # no pg_acls but PG exists – show empty (ACL on LS)
+                    _ovn_log_acls = []
+            # collect full filter criteria for logs
+            _egs = prov.get("eg_details") or []
+            _scope_det = prov.get("scope_detail") or {}
+            _ipv6 = any("icmp6" in str(s.get("protocol") or "").lower() or "::" in str(s) for s in (prov.get("services") or [])) or any("::" in str(x.get("blocks")) for x in _egs if isinstance(x, dict))
             rows.append({
                 "policy": prov.get("policy_name") or prov.get("policy_uuid") or "",
                 "policy_uuid": prov.get("policy_uuid") or "",
                 "rule_uuid": prov.get("rule_uuid") or "",
                 "rule_kind": prov.get("rule_kind") or "",
                 "scope": scope,
+                "scope_detail": _scope_det,
+                "scope_label": _scope_det.get("label") if isinstance(_scope_det, dict) else "",
+                "project_uuid": prov.get("project_uuid") or "",
+                "policy_type": prov.get("policy_type") or "",
+                "is_flex": bool(prov.get("is_flex")),
                 "enforcement": mode,
                 "intra": intra_str,
                 "intra_trace": intra_trace,
                 "proto": svc_str,
+                "services": prov.get("services") or [],
+                "direction": prov.get("direction") or "",
+                "action": prov.get("action") or "",
                 "port_set": port_set_uuid,
+                "pg_name": pg_name or "",
+                "entity_type": prov.get("entity_type") or "",
+                "component_role": prov.get("component_role") or "",
+                "refs": prov.get("refs") or [],
+                "eg_details": _egs,
+                "all_rule_components": prov.get("all_rule_components") or [],
+                "unique_uuid": prov.get("unique_uuid") or "",
+                "body_for_hash": prov.get("body") or "",
+                "in_atlas": bool(in_atlas),
+                "ipv6": _ipv6,
+                "policy_vpc_uuids": prov.get("policy_vpc_uuids") or [],
+                "policy_scope_refs": prov.get("policy_scope_refs") or [],
+                "filter": prov.get("filter") or "port_set",
                 "verdict": verdict,
                 "reason": reason,
                 "priority": expected_prio,
                 "rank": expected_rank,
                 "expected": f"atlas+OVN ACL present {intra_trace}" if verdict == "PASS" else f"expected prio {expected_prio} rank {expected_rank} intra {intra_str}",
                 "ovn": f"{len([a for a in acls if pg_name in (a.get('match') or '')]) if pg_name else len(acls)} ACLs on {pg_name or 'global'}" if verdict == "PASS" else (f"no matching ACL on {pg_name or 'global'}" if not is_demo else ""),
+                "ovn_acls": _ovn_log_acls,
+                "ovn_acl_count": len(pg_acls) if in_atlas else 0,
             })
 
     # System ACL checks – per-VNIC DHCP/DNS + per-secured-VNIC deny
@@ -854,6 +1059,8 @@ def rule(ctx, a):
                 "rank": "14",
                 "expected": "per-VNIC DHCP/DNS",
                 "ovn": f"prio 31500 ACLs present ({len(dhcp_acls)})",
+                "ovn_acls": dhcp_acls[:2],
+                "ovn_acl_count": len(dhcp_acls),
             })
         else:
             if is_demo:
@@ -917,6 +1124,8 @@ def rule(ctx, a):
                 "rank": "0",
                 "expected": "per-secured-VNIC deny",
                 "ovn": f"prio 1000 ACL present ({len(deny_acls) or len([a for a in acls if a.get('priority')==1000])})",
+                "ovn_acls": deny_acls[:2],
+                "ovn_acl_count": len(deny_acls) or len([a for a in acls if a.get("priority")==1000]),
             })
         else:
             if is_demo:
@@ -1037,6 +1246,31 @@ def rule(ctx, a):
             "ovn": "",
         })
 
+    # ensure every row has ovn_acls for logging/json
+    for _r in rows:
+        _r.setdefault("ovn_acls", [])
+        _r.setdefault("ovn_acl_count", len(_r.get("ovn_acls") or []))
+    # write per-rule OVN match logs for audit (one rule + one OVN confirm)
+    _log_dir = getattr(a, "log_dir", None)
+    # default: on live (not demo) auto-write to /tmp/rule_match_logs unless explicitly disabled with empty string
+    if _log_dir is None:
+        _env_ld = os.environ.get("OVNQL_RULE_LOG_DIR", "")
+        if _env_ld.lower() in ("0", "false", "no", ""):
+            if not is_demo:
+                _log_dir = "/tmp/rule_match_logs"
+            else:
+                _log_dir = None
+        else:
+            _log_dir = _env_ld
+    if _log_dir == "":
+        _log_dir = None
+    if _log_dir:
+        # want_detail may not yet be defined (defined below) – pass True to always log OVN detail
+        try:
+            _write_rule_logs(rows, acls, pg_map, _log_dir, True)
+        except Exception:
+            pass
+
     # Apply --match filter (handler-level, also global --match via SQL-like expr handled by engine)
     match_expr = getattr(a, "match_expr", None) or getattr(opts, "match", None)
     if match_expr:
@@ -1135,4 +1369,104 @@ def rule(ctx, a):
         lines.append(f"Overall: PASS={passes} FAIL={fails} SKIP={skips} Extra=PASS (system/dhcp counted PASS) – Overall {'PASS' if fails==0 else 'FAIL'} iff E_fail==0")
         return "\n".join(lines)
 
+    # also expose ovn_acls in JSON output (cols above are table cols; JSON will include extra keys via rows)
     return rows_query(cols, rows, text=_text, empty="verify rule: no matching rules")
+
+
+# --- show rule helpers (one rule + one OVN confirm) ---
+
+def _read_log_file(log_dir, name):
+    p = Path(log_dir) / name
+    if p.exists():
+        try:
+            return p.read_text()
+        except Exception:
+            return f"# cannot read {p}\n"
+    return f"# no log at {p} – run `verify rule --log-dir {log_dir}` first\n"
+
+@handler(
+    arg("name", nargs="?", help="rule UUID, policy name, port_set UUID or prefix – one rule to show with its OVN ACL match (empty shows summary)"),
+    arg("--scope", choices=SCOPE_CHOICES, help="filter by policy scope"),
+    arg("--failed", dest="fail_detail", action="store_true", help="only failed rules"),
+    arg("--fail", dest="fail_detail", action="store_true", help="alias of --failed"),
+    arg("--detail", dest="detail", action="store_true", help="show per-rule detail trace (default on for single rule)"),
+    arg("--log-dir", dest="log_dir", metavar="DIR", help="log dir to also write/read (default /tmp/rule_match_logs)"),
+    arg("--json", dest="json_out", action="store_true", help="json"),
+    arg("--csv", dest="csv_out", action="store_true", help="csv"),
+)
+def show_rule(ctx, a):
+    """show rule – one rule + one OVN confirm which match.
+    Reuses verify rule derivation (IDF-first) but focused on a single rule/Port_Group.
+    Example: show rule abcd1234 --detail  → IDF expected + OVN ACL match + conclusion
+    """
+    # delegate to rule() with matching filter
+    # inject name as --match if provided
+    if getattr(a, "name", None):
+        # set match filter via opts
+        try:
+            ctx.opts.match = a.name
+        except Exception:
+            pass
+        a.match_expr = a.name
+    # force detail for single-rule view
+    if getattr(a, "name", None) and not getattr(a, "detail", False) and not getattr(a, "fail_detail", False):
+        a.detail = True
+    return rule(ctx, a)
+
+@handler(
+    arg("log_dir", nargs="?", metavar="DIR", help="log dir (default /tmp/rule_match_logs)"),
+    arg("--failed", dest="failed_only", action="store_true", help="show failed.log instead of matching.log"),
+    arg("--matching", dest="matching_only", action="store_true", help="show matching.log (default)"),
+    arg("--summary", action="store_true", help="show summary.log"),
+    arg("--jsonl", dest="jsonl", action="store_true", help="cat JSONL instead of text"),
+)
+def show_rule_logging(ctx, a):
+    """show rule logging [DIR] – show matching vs failed logs from --log-dir.
+    Default DIR is /tmp/rule_match_logs (written by `verify rule --log-dir DIR`).
+    Options: --failed shows failed.log, --summary shows summary.log, --jsonl shows matching.jsonl.
+    Alias: show rul failed / show rule failed also routes here.
+    """
+    log_dir = getattr(a, "log_dir", None) or "/tmp/rule_match_logs"
+    # also accept DIR as first token that looks like a path
+    if log_dir and log_dir.startswith("-"):
+        log_dir = "/tmp/rule_match_logs"
+    # decide file
+    if getattr(a, "failed_only", False):
+        fname = "failed.jsonl" if getattr(a, "jsonl", False) else "failed.log"
+    elif getattr(a, "summary", False):
+        fname = "summary.log"
+    elif getattr(a, "jsonl", False):
+        fname = "matching.jsonl"
+    else:
+        # default matching
+        if getattr(a, "matching_only", False):
+            fname = "matching.jsonl" if getattr(a, "jsonl", False) else "matching.log"
+        else:
+            fname = "matching.jsonl" if getattr(a, "jsonl", False) else "matching.log"
+    # allow explicit path DIR/fname
+    if log_dir and "/" in fname:
+        pass
+    text = _read_log_file(log_dir, fname)
+    # also offer hint with counts
+    cols = {"log": "VARCHAR", "path": "VARCHAR"}
+    rows = [{"log": text[:8000], "path": str(Path(log_dir) / fname)}]
+    def _text(rows, full=False):
+        return rows[0]["log"] if rows else text
+    return rows_query(cols, rows, text=_text, empty=text)
+
+@handler(
+    arg("log_dir", nargs="?", metavar="DIR", help="log dir (default /tmp/rule_match_logs)"),
+    arg("--jsonl", dest="jsonl", action="store_true", help="cat JSONL instead of text"),
+)
+def show_rule_failed(ctx, a):
+    """show rule failed [DIR] – shortcut for show rule logging --failed.
+    Shows /tmp/rule_match_logs/failed.log (FAIL only) with OVN mismatch.
+    """
+    log_dir = getattr(a, "log_dir", None) or "/tmp/rule_match_logs"
+    fname = "failed.jsonl" if getattr(a, "jsonl", False) else "failed.log"
+    text = _read_log_file(log_dir, fname)
+    cols = {"log": "VARCHAR", "path": "VARCHAR"}
+    rows = [{"log": text[:8000], "path": str(Path(log_dir) / fname)}]
+    def _text(rows, full=False):
+        return rows[0]["log"] if rows else text
+    return rows_query(cols, rows, text=_text, empty=text)

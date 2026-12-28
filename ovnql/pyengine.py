@@ -146,7 +146,7 @@ def run_pure(path, args, opts, engine):
     """Execute a command using pure Python stdlib."""
     p = tuple(path)
     # Cadmus, verify-fns-flow and verify-rule are pure-Python handlers that must not hit SQL.
-    if p in (("cadmus", "check"), ("verify", "fns", "flow"), ("verify", "rule"), ("verify", "rules")):
+    if p in (("cadmus", "check"), ("verify", "fns", "flow"), ("verify", "rule"), ("verify", "rules")) or (len(p)>=2 and p[0]=="show" and p[1] in ("rule","rules","rul")):
         try:
             from . import forest as _forest
             from .cli import Context, leaf_parser
