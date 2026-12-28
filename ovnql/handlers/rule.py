@@ -599,12 +599,44 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
             lines.append(f"  expected prio/rank: {r.get('priority','')} / {r.get('rank','')}  expected={r.get('expected','')}")
             lines.append(f"  ovn: {r.get('ovn','')}  pg_acls={r.get('ovn_acl_count',0)}")
             all_pg_acls = r.get("pg_acls") or r.get("ovn_acls") or []
+            # evidence subset: only the ACL(s) that actually prove this rule (keep output simple)
+            # prefer the hit ACL (prio in expected band) else first 2 allows as evidence, not all 31
+            evidence_acls = []
             if all_pg_acls:
-                # 1) raw OVN as stored in NB – exact match string for audit/debugging
-                lines.append(f"    OVN raw ({len(all_pg_acls)} ACLs on this PG):")
-                for acl in all_pg_acls:
+                exp_prios = set()
+                for _tok in (r.get("priority") or "").replace(","," ").split():
+                    try: exp_prios.add(int(_tok))
+                    except: pass
+                # 1) priority in expected band
+                for ac in all_pg_acls:
+                    if ac.get("priority") in exp_prios:
+                        evidence_acls.append(ac)
+                # 2) fallback: picked hit is not tracked by priority (live lenient 1055->1075), pick first allow(s)
+                if not evidence_acls:
+                    allows = [ac for ac in all_pg_acls if "allow" in str(ac.get("action") or "").lower()]
+                    # keep at most 2 OUT + 2 IN as evidence
+                    seen_out = seen_in = 0
+                    for ac in allows:
+                        d = (ac.get("direction") or "").lower()
+                        if "from" in d and seen_out < 2:
+                            evidence_acls.append(ac); seen_out += 1
+                        elif "to" in d and seen_in < 2:
+                            evidence_acls.append(ac); seen_in += 1
+                        if len(evidence_acls) >= 4:
+                            break
+                    if not evidence_acls:
+                        evidence_acls = all_pg_acls[:2]
+            if all_pg_acls:
+                # 1) raw OVN as stored in NB – exact match string for audit/debugging (evidence only, not all 31)
+                shown = len(evidence_acls)
+                total = len(all_pg_acls)
+                suffix = f" (showing {shown} evidence of {total} on PG)" if shown < total else ""
+                lines.append(f"    OVN raw{suffix}:")
+                for acl in evidence_acls:
                     lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
                     lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
+                if total > shown:
+                    lines.append(f"      ... +{total - shown} more ACLs on PG (see full dump with --detail or /tmp/rule_match_logs/per-rule)")
                 # 2) human-readable interpretation – parsed via ovnql.match + report.acl_tables (like `verify acl`)
                 try:
                     from .. import report as _report
@@ -619,7 +651,8 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                     _groups = {}
                     names = Names(_sets, _groups, {})
                     _rows = []
-                    for _acl in all_pg_acls:
+                    # human table also only for evidence (not all 31)
+                    for _acl in evidence_acls:
                         _match = _acl.get("match") or ""
                         _dir_raw = (_acl.get("direction") or "").lower()
                         _dir = "out" if "from" in _dir_raw else "in" if "to" in _dir_raw else _dir_raw
@@ -723,6 +756,23 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                     (per / f"{r.get('verdict','')}_{safe_ru}.log").write_text(block)
                     (per / f"ASS_{safe_ru}.log").write_text(block)
                     (per / f"PASS_{safe_ru}.log" if r.get("verdict")=="PASS" else f"FAIL_{safe_ru}.log").write_text(block)
+        except Exception:
+            pass
+        # separate simple evidence folder: one concise file per rule (only the matching ACL, keeps it simple)
+        try:
+            ev = p / "evidence"
+            ev.mkdir(exist_ok=True)
+            try:
+                for _old in list(ev.iterdir()):
+                    if _old.is_file(): _old.unlink()
+            except Exception:
+                pass
+            for r in rows_full:
+                # reuse fmt_rule_block but evidence_acls already trimmed, so block is already concise
+                block = fmt_rule_block(r) + "\n"
+                ru = r.get("rule_uuid") or r.get("port_set") or "norule"
+                safe_ru = re.sub(r"[^A-Za-z0-9._-]", "_", ru)[:48]
+                (ev / f"{r.get('verdict','PASS')}_{safe_ru}.log").write_text(block)
         except Exception:
             pass
         # per-port-set directory removed per UX: per-rule is sufficient; clean legacy dir if present
