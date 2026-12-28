@@ -566,6 +566,23 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                         lines.append(f"  peer   port_set: {pps[0]}  peer IPs: {r.get('peer_ips') or []}")
                     else:
                         lines.append(f"  peer   port_set(s) ({len(pps)}): {pps}  peer IPs: {r.get('peer_ips') or []}")
+                    # For isolation with 3 groups, also show all 3 port_sets in the group
+                    if (r.get('family') or '').lower() == 'isolation' and pps:
+                        all_in_group = [r.get('port_set')] + pps
+                        lines.append(f"  isolation group all port_sets (3): {all_in_group}")
+                        # Show IPs per port_set for complete trace
+                        try:
+                            for ps_id in all_in_group:
+                                # find IPs for that ps_id from stored src/peer or via peer lookup
+                                if ps_id == r.get('port_set'):
+                                    ips = r.get('src_ips') or []
+                                else:
+                                    # lookup via peer_vnics or via stored mapping - use peer_ips partition? fallback to per-ps IPs via r's peer_vms partitioned is not available, so show via peer_ips aggregated note
+                                    ips = r.get('peer_ips') or []
+                                    # For isolation we have aggregated peer IPs, keep simple
+                                lines.append(f"    - {ps_id[:8]} IPs: {ips[:6]}{' ...' if len(ips)>6 else ''}")
+                        except Exception:
+                            pass
                 elif r.get('peer_ips'):
                     lines.append(f"  peer   port_set: (address_set)  peer IPs/CIDRs: {r.get('peer_ips') or []}")
                     if r.get('peer_cidrs'):
@@ -1282,6 +1299,12 @@ def rule(ctx, a):
             _egs = prov.get("eg_details") or []
             _scope_det = prov.get("scope_detail") or {}
             _ipv6 = any("icmp6" in str(s.get("protocol") or "").lower() or "::" in str(s) for s in (prov.get("services") or [])) or any("::" in str(x.get("blocks")) for x in _egs if isinstance(x, dict))
+            # Also detect IPv6 via OVN ACLs (e.g. isolation ip6 at prio 1001)
+            if not _ipv6:
+                for ac in pg_acls:
+                    if "ip6" in (ac.get("match") or "").lower() or "icmp6" in (ac.get("match") or "").lower():
+                        _ipv6 = True
+                        break
             # VM details for this port_set and its peer(s)
             _src_vm_details = [vnic_vm_detail(v) for v in (vnics or [])]
             _peer_vm_details = [vnic_vm_detail(v) for v in (peer_vnics or [])]
