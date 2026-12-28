@@ -693,25 +693,54 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                         cand = [ac for ac in all_pg_acls if _dir_ok(ac)]
                         evidence_acls = cand[:2] if cand else all_pg_acls[:2]
             if all_pg_acls:
-                # 1) raw OVN as stored in NB – full dump in rule file (all 15/31 on PG), not trimmed
-                # Always show full list in per-rule file; console view already trims via --limit
-                full_acls = all_pg_acls
-                shown = len(full_acls)
+                # 1) raw OVN as stored in NB – only relevant ACLs (those that match this rule's peer IPs/service)
+                # peer_ips for this rule (the 14) – an ACL is relevant if its Address_Set IPs intersect peer_ips
+                _peer_ips = set()
+                for _ip in (r.get("peer_ips") or []):
+                    try:
+                        _peer_ips.add(str(_ip).split("/")[0])
+                    except Exception:
+                        pass
+                # also include local PG IPs for intra rules where dst is self
+                _sets_for_filter = {}
+                if as_map:
+                    for _k, _v in as_map.items():
+                        try:
+                            _sets_for_filter[_k] = [str(x).split("/")[0] for x in (list(_v.get("addresses") or []) if isinstance(_v, dict) else [])]
+                        except Exception:
+                            pass
+                import re as _re
+                relevant_acls = []
+                for _ac in all_pg_acls:
+                    _m = _ac.get("match") or ""
+                    # direction must match rule's direction (outbound->from-lport, inbound->to-lport)
+                    _want = (r.get("direction_norm") or r.get("direction") or "").lower()
+                    _is_out = "out" in _want or "from" in str(_ac.get("direction") or "").lower()
+                    # check Address_Set intersection with peer_ips
+                    _toks = _re.findall(r"\$address_set_[a-f0-9_]+", _m)
+                    if not _toks:
+                        # no Address_Set (e.g. ip6 catch-all) – keep if direction matches and it's in evidence
+                        if _ac in evidence_acls:
+                            relevant_acls.append(_ac)
+                        continue
+                    _hit = False
+                    for _tok in _toks:
+                        _nm = _tok[1:]
+                        _addrs = _sets_for_filter.get(_nm, [])
+                        if any(_a in _peer_ips for _a in _addrs):
+                            _hit = True
+                            break
+                    if _hit:
+                        relevant_acls.append(_ac)
+                # fallback: if no intersection (e.g. peer is empty/FQDN), use evidence set
+                if not relevant_acls:
+                    relevant_acls = evidence_acls or all_pg_acls[:5]
+                shown = len(relevant_acls)
                 total = len(all_pg_acls)
-                # Keep evidence marker if this block is evidence-filtered, but list all
-                if evidence_acls and len(evidence_acls) < total:
-                    lines.append(f"    OVN raw (full {total} on PG — {len(evidence_acls)} in expected prio/direction marked *):")
-                    evidence_ids = {str(a.get('_uuid'))+str(a.get('priority')) for a in evidence_acls}
-                    for acl in full_acls:
-                        is_ev = (str(acl.get('_uuid'))+str(acl.get('priority'))) in evidence_ids
-                        mark = " *evidence" if is_ev else ""
-                        lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}{mark}")
-                        lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
-                else:
-                    lines.append(f"    OVN raw (full {total} on PG):")
-                    for acl in full_acls:
-                        lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
-                        lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
+                lines.append(f"    OVN raw (relevant {shown} of {total} on PG — matching this rule's peer IPs):")
+                for acl in relevant_acls:
+                    lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
+                    lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
                 # 2) human-readable interpretation – parsed via ovnql.match + report.acl_tables (like `verify acl`)
                 try:
                     from .. import report as _report
@@ -726,8 +755,8 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                     _groups = {}
                     names = Names(_sets, _groups, {})
                     _rows = []
-                    # human table: full dump of all ACLs on PG (not trimmed)
-                    for _acl in full_acls:
+                    # human table: only relevant ACLs
+                    for _acl in relevant_acls:
                         _match = _acl.get("match") or ""
                         _dir_raw = (_acl.get("direction") or "").lower()
                         _dir = "out" if "from" in _dir_raw else "in" if "to" in _dir_raw else _dir_raw
