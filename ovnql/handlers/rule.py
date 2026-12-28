@@ -557,6 +557,13 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
             lines.append(f"  vpc: {r.get('policy_vpc_uuids') or []}  scope_refs={r.get('policy_scope_refs') or []}")
             lines.append(f"  enforce/monitor: {r.get('enforcement','')}  direction={r.get('direction','') or 'n/a'}  action={r.get('action','') or 'n/a'}  ipv6={r.get('ipv6', False)}  filter={r.get('filter','')}  entity_type={r.get('entity_type','')}  role={r.get('component_role','')}")
             lines.append(f"  port_set: {r.get('port_set','')}  pg: {r.get('pg_name','') or '(none)'}  in_atlas={r.get('in_atlas','')}")
+            # explicit local/peer port_set IDs + IPs + service group as requested
+            try:
+                lines.append(f"  local  port_set: {r.get('port_set','') or '-'}  pg: {r.get('pg_name','') or '-'}  IPs: {r.get('src_ips') or []}")
+                lines.append(f"  peer   port_set(s): {r.get('peer_port_sets') or r.get('peer_port_set') or []}  peer IPs: {r.get('peer_ips') or []}")
+                lines.append(f"  service group: {r.get('proto','') or r.get('service_group','') or 'any'}  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
+            except Exception:
+                pass
             try:
                 lines.append(f"  services: {json.dumps(r.get('services') or [], default=str)}  proto_map={r.get('proto','')}  checked={r.get('checked','')}")
             except Exception:
@@ -981,10 +988,13 @@ def rule(ctx, a):
             # Find peer provs in same policy_uuid
             peers = policy_provs.get(prov.get("policy_uuid") or "", [])
             # peer is other prov with same policy but different port_set
+            peer_ps_uuids = []
             for pp in peers:
                 if pp.get("port_set","").lower() != low:
                     # treat as peer
                     plow = pp.get("port_set","").lower()
+                    if pp.get("port_set") and pp.get("port_set") not in peer_ps_uuids:
+                        peer_ps_uuids.append(pp.get("port_set"))
                     pv = ps_vnic_map.get(plow, [])
                     peer_vnics.extend(pv)
             for v in peer_vnics:
@@ -1213,6 +1223,9 @@ def rule(ctx, a):
                 "direction_norm": _dir_norm,
                 "action": prov.get("action") or "",
                 "port_set": port_set_uuid,
+                "peer_port_sets": peer_ps_uuids or [],
+                "peer_port_set": peer_ps_uuids[0] if peer_ps_uuids else "",
+                "service_group": svc_str,
                 "pg_name": pg_name or "",
                 "entity_type": prov.get("entity_type") or "",
                 "component_role": prov.get("component_role") or "",
