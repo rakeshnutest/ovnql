@@ -521,7 +521,7 @@ def _match_acl_for_expected(expected, acls, address_sets, pg_map):
         return acl, "matched"
     return None, "no ACL matched"
 
-def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=None):
+def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=None, idf=None):
     """Write per-rule OVN match logs to log_dir.
     rows_full: list of row dicts before --failed filtering (includes PASS/FAIL/SKIP)
     Writes matching.log (PASS), failed.log (FAIL), summary.log, per-rule JSONL, and per-rule text.
@@ -599,8 +599,60 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
             try:
                 for eg in (r.get("eg_details") or []):
                     lines.append(f"    EG {eg.get('uuid','')[:36]} name={eg.get('name','') or ''} allowed={eg.get('allowed_names') or eg.get('category_names') or []} except={eg.get('except_names') or []} blocks={str(eg.get('allowed_address_blocks') or eg.get('address_blocks') or [])[:600]}")
+                # full port-set definitions: cat / AG / SG for both local and peer
                 for c in (r.get("all_rule_components") or []):
-                    lines.append(f"    comp role={c.get('role',''):18} type={c.get('entity_type',''):10} refs={c.get('refs') or []} port_set={c.get('port_set','')[:36]}")
+                    ps = c.get('port_set') or ''
+                    _label = "LOCAL" if ps and ps.lower() == (r.get('port_set') or '').lower() else "PEER " if ps else "COMP "
+                    _cats = []
+                    _ags = []
+                    for eg in (c.get("eg_details") or []):
+                        _cats.extend(eg.get('category_names') or eg.get('allowed_names') or [])
+                        for b in (eg.get('allowed_address_blocks') or eg.get('address_blocks') or []):
+                            if isinstance(b, dict):
+                                _ags.append(b.get('cidr') or b.get('address') or str(b))
+                            elif isinstance(b, str) and '/' in b:
+                                _ags.append(b)
+                    # pg name with real pg_map
+                    _pgn = _pg_name_for_port_set(ps, pg_map) if ps and pg_map else (ps[:32] if ps else '-')
+                    lines.append(f"    comp [{_label}] role={c.get('role',''):18} type={c.get('entity_type',''):10} refs={c.get('refs') or []} port_set={ps[:36]:36} pg={str(_pgn or '-')[:40]:40} cats={_cats or '-'} ag_blocks={_ags[:3] or '-'}")
+                # service group full expansion (Map<proto,List<portSpec>>) + cat/ag linkage for this rule
+                try:
+                    _sgs = r.get('services') or []
+                    for s in _sgs:
+                        sg_uuid = s.get('service_group_uuid') or s.get('uuid') or ''
+                        if sg_uuid and idf:
+                            _pmap = _expand_service_group(sg_uuid, idf)
+                            if _pmap:
+                                lines.append(f"    SG {sg_uuid[:36]} proto_map={_pmap}")
+                            else:
+                                lines.append(f"    SG {sg_uuid[:36]} raw={str(s)[:300]} (no proto_map)")
+                        elif s.get('protocol'):
+                            lines.append(f"    SVC proto={s.get('protocol')} ports={s.get('ports') or s.get('port') or 'any'}")
+                        elif sg_uuid:
+                            lines.append(f"    SG {sg_uuid[:36]} (idf unavailable)")
+                except Exception:
+                    pass
+                try:
+                    _pol_uuid = r.get('policy_uuid') or ''
+                    if _pol_uuid and idf:
+                        _pol = (idf.get('network_security_policy_by_uuid') or {}).get(_pol_uuid) or {}
+                        if _pol:
+                            # resolve cat names for readability
+                            def _cat_names(uuids):
+                                out=[]
+                                for u in (uuids or []):
+                                    c=(idf.get('network_category_by_uuid') or {}).get(u) or {}
+                                    out.append(c.get('name') or c.get('fq_name') or u[:8])
+                                return out
+                            def _ag_names(uuids):
+                                out=[]
+                                for u in (uuids or []):
+                                    a=(idf.get('network_address_group_by_uuid') or {}).get(u) or {}
+                                    out.append(a.get('name') or u[:8])
+                                return out
+                            lines.append(f"    POLICY {r.get('policy','')} cats src={_cat_names(_pol.get('source_category_uuid_list') or [])} dst={_cat_names(_pol.get('destination_category_uuid_list') or [])} ags src={_ag_names(_pol.get('source_address_group_uuid_list') or [])} dst={_ag_names(_pol.get('destination_address_group_uuid_list') or [])} sgs={_pol.get('service_group_uuid_list') or []}")
+                except Exception:
+                    pass
             except Exception:
                 pass
             lines.append(f"  unique_uuid: {r.get('unique_uuid','') or ''}  body_hash_src={str(r.get('body_for_hash',''))[:120]}")
@@ -1924,7 +1976,7 @@ def rule(ctx, a):
     if _log_dir:
         # want_detail may not yet be defined (defined below) – pass True to always log OVN detail
         try:
-            _write_rule_logs(rows, acls, pg_map, _log_dir, True, as_map)
+            _write_rule_logs(rows, acls, pg_map, _log_dir, True, as_map, idf)
         except Exception:
             pass
 
