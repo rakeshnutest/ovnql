@@ -462,16 +462,14 @@ def project_allows_vnic(vnic_uuid: str, project_uuid: str, idf: Dict) -> Tuple[b
 
     if is_global:
         # Global policy: allow only global/shared VNICs (exclude project-specific)
-        if is_shared and not all_vnic_projs:
-            return True, "project=GLOBAL -> allow global/shared VNIC"
-        if all_vnic_projs:
-            # if VNIC has any concrete project, GLOBAL denies (unless shared wildcard)
-            # shared VNICs were already handled; here deny project-specific
-            return False, f"project=GLOBAL -> deny (VNIC projects {sorted(all_vnic_projs)[:2]} not global)"
-        # also check old VLAN heuristic for backward compat
+        # VLAN heuristic first – project-specific VLAN VNICs must be denied even if shared flag is set
         vlan_proj = _vlan_vnic_project(vnic_uuid, idf)
         if vlan_proj != ZERO:
             return False, f"project=GLOBAL -> deny (VLAN VNIC is proj {vlan_proj[:8]})"
+        if all_vnic_projs:
+            return False, f"project=GLOBAL -> deny (VNIC projects {sorted(all_vnic_projs)[:2]} not global)"
+        if is_shared and not all_vnic_projs:
+            return True, "project=GLOBAL -> allow global/shared VNIC"
         return True, "project=GLOBAL -> allow global VPC/VLAN"
 
     # Non-zero project policy
@@ -479,15 +477,10 @@ def project_allows_vnic(vnic_uuid: str, project_uuid: str, idf: Dict) -> Tuple[b
     if pol in all_vnic_projs:
         src = "VM" if pol in vm_projs else ("VPC" if pol in vpc_projs else "subnet")
         return True, f"project={project_uuid[:8]} -> allow (VNIC {src} project {pol[:8]})"
-    # Shared: port is shared_with that project (shared=True => visible to all)
-    if is_shared:
-        return True, f"project={project_uuid[:8]} -> allow (VNIC shared/visible to All, matches {pol[:8]})"
-    # Fallback to VLAN heuristic (lab-specific)
+    # VLAN heuristic is authoritative for VLAN VNICs (VM categories carry project)
     vlan_proj = _vlan_vnic_project(vnic_uuid, idf)
     if vlan_proj.lower() == pol:
         return True, f"project={project_uuid[:8]} -> allow (VLAN heuristic proj {vlan_proj[:8]})"
-    if not all_vnic_projs and is_shared:
-        return True, f"project={project_uuid[:8]} -> allow (no VNIC project in IDF; scope governs)"
     return False, f"project={project_uuid[:8]} -> deny (VNIC projects {sorted(all_vnic_projs)[:2] or ['global']} mismatch; shared_with does not include {pol[:8]})"
 
 # ---------------------------------------------------------------------------
