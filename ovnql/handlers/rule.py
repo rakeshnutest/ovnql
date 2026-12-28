@@ -555,7 +555,8 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
             lines.append(f"  rule: {r.get('rule_uuid','') or '(no uuid)'}  kind={r.get('rule_kind','')}  policy={r.get('policy','')} ({r.get('policy_uuid','')[:8] or ''})  project={r.get('project_uuid','') or '0000(global)'}  type={r.get('policy_type','') or ''}  flex={r.get('is_flex', False)}")
             lines.append(f"  scope: {r.get('scope','')}  label={r.get('scope_label','') or (r.get('scope_detail',{}) or {}).get('label','') or ''}  scope_detail={json.dumps(r.get('scope_detail') or {}, default=str)}")
             lines.append(f"  vpc: {r.get('policy_vpc_uuids') or []}  scope_refs={r.get('policy_scope_refs') or []}")
-            lines.append(f"  enforce/monitor: {r.get('enforcement','')}  direction={r.get('direction','') or 'n/a'}  action={r.get('action','') or 'n/a'}  ipv6={r.get('ipv6', False)}  filter={r.get('filter','')}  entity_type={r.get('entity_type','')}  role={r.get('component_role','')}")
+            lines.append(f"  enforce/monitor: {r.get('enforcement','')}  direction={r.get('direction','') or 'n/a'}  action={r.get('action','') or 'n/a'}  ipv6={r.get('ipv6', False)}  ipv6_only={r.get('ipv6_only', False)}  filter={r.get('filter','')}  entity_type={r.get('entity_type','')}  role={r.get('component_role','')}")
+            lines.append(f"  flags: ipv6={r.get('ipv6', False)} ipv6_only={r.get('ipv6_only', False)} has_ipv4={r.get('has_ipv4', False)} ipv4_scope={r.get('ipv4_address_scope')} ipv6_scope={r.get('ipv6_address_scope')} is_system={r.get('is_system_policy')} hitlog={r.get('is_policy_hitlog_enabled')} flex={r.get('is_flex', False)} policy_type={r.get('policy_type','')}")
             lines.append(f"  port_set: {r.get('port_set','')}  pg: {r.get('pg_name','') or '(none)'}  in_atlas={r.get('in_atlas','')}")
             # explicit local/peer port_set IDs + IPs + service group as requested
             try:
@@ -569,18 +570,16 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                     # For isolation with 3 groups, also show all 3 port_sets in the group
                     if (r.get('family') or '').lower() == 'isolation' and pps:
                         all_in_group = [r.get('port_set')] + pps
-                        lines.append(f"  isolation group all port_sets (3): {all_in_group}")
-                        # Show IPs per port_set for complete trace
+                        lines.append(f"  isolation group all port_sets ({len(all_in_group)}): {all_in_group}")
+                        # Show IPs per port_set for complete trace using peer_ps_ip_map
                         try:
+                            pmap = r.get('peer_ps_ip_map') or {}
                             for ps_id in all_in_group:
-                                # find IPs for that ps_id from stored src/peer or via peer lookup
                                 if ps_id == r.get('port_set'):
                                     ips = r.get('src_ips') or []
                                 else:
-                                    # lookup via peer_vnics or via stored mapping - use peer_ips partition? fallback to per-ps IPs via r's peer_vms partitioned is not available, so show via peer_ips aggregated note
-                                    ips = r.get('peer_ips') or []
-                                    # For isolation we have aggregated peer IPs, keep simple
-                                lines.append(f"    - {ps_id[:8]} IPs: {ips[:6]}{' ...' if len(ips)>6 else ''}")
+                                    ips = pmap.get(ps_id) or []
+                                lines.append(f"    - {ps_id} IPs: {ips}")
                         except Exception:
                             pass
                 elif r.get('peer_ips'):
@@ -1305,6 +1304,35 @@ def rule(ctx, a):
                     if "ip6" in (ac.get("match") or "").lower() or "icmp6" in (ac.get("match") or "").lower():
                         _ipv6 = True
                         break
+            # ipv6_only: True only if IPv6 and no IPv4 present (check OVN + services + policy scope)
+            _has_ipv4 = any("ip4" in (ac.get("match") or "").lower() for ac in pg_acls) or any("icmp" in str(s.get("protocol") or "").lower() and "icmp6" not in str(s.get("protocol") or "").lower() for s in (prov.get("services") or []))
+            _ipv6_only = bool(_ipv6 and not _has_ipv4)
+            # Policy-level address scope flags from IDF (ipv4_address_scope / ipv6_address_scope)
+            _pol_ipv4_scope = None
+            _pol_ipv6_scope = None
+            _pol_is_system = None
+            _pol_hitlog = None
+            try:
+                _pol_obj = (idf.get("network_security_policy_by_uuid") or {}).get(prov.get("policy_uuid") or "")
+                if _pol_obj:
+                    _pol_ipv4_scope = _pol_obj.get("ipv4_address_scope")
+                    _pol_ipv6_scope = _pol_obj.get("ipv6_address_scope")
+                    _pol_is_system = _pol_obj.get("is_system_policy")
+                    _pol_hitlog = _pol_obj.get("is_policy_hitlog_enabled")
+                    # policy scope overrides ipv6_only if explicitly set
+                    if _pol_ipv6_scope is True and _pol_ipv4_scope is False:
+                        _ipv6_only = True
+                    if _pol_ipv6_scope is False:
+                        _ipv6_only = False
+            except Exception:
+                pass
+            # per-peer port_set -> IPs map for isolation group detail
+            _peer_ps_ip_map = {}
+            for ps_id in (peer_ps_uuids or []):
+                ips = []
+                for v in ps_vnic_map.get(ps_id.lower(), []):
+                    ips.extend(ips_for_vnic(v))
+                _peer_ps_ip_map[ps_id] = sorted(set(ips))
             # VM details for this port_set and its peer(s)
             _src_vm_details = [vnic_vm_detail(v) for v in (vnics or [])]
             _peer_vm_details = [vnic_vm_detail(v) for v in (peer_vnics or [])]
@@ -1358,6 +1386,13 @@ def rule(ctx, a):
                 "body_for_hash": prov.get("body") or "",
                 "in_atlas": bool(in_atlas),
                 "ipv6": _ipv6,
+                "ipv6_only": _ipv6_only,
+                "has_ipv4": _has_ipv4,
+                "ipv4_address_scope": _pol_ipv4_scope,
+                "ipv6_address_scope": _pol_ipv6_scope,
+                "is_system_policy": _pol_is_system,
+                "is_policy_hitlog_enabled": _pol_hitlog,
+                "peer_ps_ip_map": _peer_ps_ip_map,
                 "policy_vpc_uuids": prov.get("policy_vpc_uuids") or [],
                 "policy_scope_refs": prov.get("policy_scope_refs") or [],
                 "filter": prov.get("filter") or "port_set",
