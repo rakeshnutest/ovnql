@@ -1428,26 +1428,44 @@ def rule(ctx, a):
                 ovn_has_acl = False
 
             # Enrich peer IPs for address_set peers from OVN ACL address_set (since VNIC list is empty)
+            # Only enrich if peer_comp actually referenced an AG (has refs or address_blocks); empty peer = allow-all / fns_intelligence -> keep empty, not bleed local IPs
             if not peer_ips and pg_acls and peer_comp and not peer_ps_uuids:
-                try:
-                    import re as _re2
-                    for ac in pg_acls[:4]:
-                        m = ac.get("match") or ""
-                        for token in _re2.findall(r'\$([A-Za-z0-9_]+)', m):
-                            if token in as_map:
-                                cidrs = as_map[token]
-                                if isinstance(cidrs, dict):
-                                    cidrs = cidrs.get("addresses") or []
-                                cidrs = cidrs or []
-                                for c in cidrs:
-                                    if c and c not in peer_ips:
-                                        peer_ips.append(c)
-                                if token not in peer_cidrs:
-                                    peer_cidrs.append(token)
-                    peer_ips = sorted(set(peer_ips))
-                    peer_cidrs = sorted(set(peer_cidrs))
-                except Exception:
+                _has_ref = bool(peer_comp.get("refs"))
+                _has_blocks = any((eg.get("allowed_address_blocks") or eg.get("address_blocks")) for eg in (peer_comp.get("eg_details") or []))
+                if not (_has_ref or _has_blocks):
+                    # empty address_set peer (e.g. allow all by fns_intelligence) — leave peer empty, don't union random ACLs
                     pass
+                else:
+                    try:
+                        import re as _re2
+                        _cand_acls = locals().get("relevant_for_verdict") or pg_acls
+                        _exp_prios_set = set()
+                        for _tok in (expected_prio or "").replace(","," ").split():
+                            try: _exp_prios_set.add(int(_tok))
+                            except: pass
+                        _filtered = [a for a in _cand_acls if not _exp_prios_set or a.get("priority") in _exp_prios_set]
+                        if not _filtered:
+                            _filtered = _cand_acls[:2]
+                        for ac in _filtered[:2]:
+                            m = ac.get("match") or ""
+                            for token in _re2.findall(r'\$([A-Za-z0-9_]+)', m):
+                                if token in as_map:
+                                    cidrs = as_map[token]
+                                    if isinstance(cidrs, dict):
+                                        cidrs = cidrs.get("addresses") or []
+                                    cidrs = cidrs or []
+                                    for c in cidrs:
+                                        if c and c not in peer_ips:
+                                            peer_ips.append(c)
+                                    if token not in peer_cidrs:
+                                        peer_cidrs.append(token)
+                        peer_ips = sorted(set(peer_ips))
+                        peer_cidrs = sorted(set(peer_cidrs))
+                        # strip local IPs leaked via shared address_set (defensive)
+                        if src_ips:
+                            peer_ips = [p for p in peer_ips if p.split("/")[0] not in set(src_ips)]
+                    except Exception:
+                        pass
 
             # Handle FQDN: if EG is FQDN, IPs are from IDF fqdn:[ip,ip] mapping already via ips_for_vnic (which includes those IPs)
             # No extra handling needed; FQDN EG verify port_set already handles it via policy_scope
