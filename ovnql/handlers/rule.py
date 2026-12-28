@@ -614,25 +614,34 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                 for _tok in (r.get("priority") or "").replace(","," ").split():
                     try: exp_prios.add(int(_tok))
                     except: pass
-                # 1) priority in expected band
+                # direction filter for evidence (inbound -> to-lport only, outbound -> from-lport only)
+                want = (r.get("direction_norm") or r.get("direction") or "").lower()
+                want_in = "in" in want
+                want_out = "out" in want
+                if not want_in and not want_out:
+                    want_in = want_out = True
+                def _dir_ok(ac):
+                    d = (ac.get("direction") or "").lower()
+                    if want_in and not want_out:
+                        return "to" in d
+                    if want_out and not want_in:
+                        return "from" in d
+                    return True
+                # 1) priority in expected band ( direction-filtered )
                 for ac in all_pg_acls:
-                    if ac.get("priority") in exp_prios:
+                    if ac.get("priority") in exp_prios and _dir_ok(ac):
                         evidence_acls.append(ac)
                 # 2) fallback: picked hit is not tracked by priority (live lenient 1055->1075), pick first allow(s)
                 if not evidence_acls:
                     allows = [ac for ac in all_pg_acls if "allow" in str(ac.get("action") or "").lower()]
-                    # keep at most 2 OUT + 2 IN as evidence
-                    seen_out = seen_in = 0
-                    for ac in allows:
-                        d = (ac.get("direction") or "").lower()
-                        if "from" in d and seen_out < 2:
-                            evidence_acls.append(ac); seen_out += 1
-                        elif "to" in d and seen_in < 2:
-                            evidence_acls.append(ac); seen_in += 1
-                        if len(evidence_acls) >= 4:
-                            break
+                    allows = [ac for ac in allows if _dir_ok(ac)]
+                    # keep at most 2 of the wanted direction as evidence
+                    for ac in allows[:2]:
+                        evidence_acls.append(ac)
                     if not evidence_acls:
-                        evidence_acls = all_pg_acls[:2]
+                        # fallback: any ACL in wanted direction (including drop)
+                        cand = [ac for ac in all_pg_acls if _dir_ok(ac)]
+                        evidence_acls = cand[:2] if cand else all_pg_acls[:2]
             if all_pg_acls:
                 # 1) raw OVN as stored in NB – exact match string for audit/debugging (evidence only, not all 31)
                 shown = len(evidence_acls)
