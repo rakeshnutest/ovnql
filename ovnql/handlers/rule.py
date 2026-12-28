@@ -1181,6 +1181,19 @@ def rule(ctx, a):
 
             port_set_uuid = prov.get("port_set") or low
             in_atlas = any(k.lower() == low for k in atlas_ps.keys())
+            # verify always on secured PG (where OVN ACL lives); keep only secured side per rule
+            # loc=secured only for outbound display; inbound display swaps to peer->sec via display vars
+            try:
+                _role_early = (prov.get("component_role") or "").lower()
+                _is_sec_early = "secured" in _role_early or "dest" in _role_early
+                _fam_peek_early = family_for_prov(prov)
+                if _fam_peek_early != "Isolation" and not _is_sec_early:
+                    _comps_early = prov.get("all_rule_components") or []
+                    _has_peer_ps = any((c.get("port_set") or "").lower() != low and c.get("port_set") for c in _comps_early)
+                    if _has_peer_ps:
+                        continue  # endpoint duplicate – secured side already covers verification
+            except Exception:
+                pass
 
             # Derive expected ACL presence via OVN indices
             # Determine VNICs for this port_set
@@ -1367,6 +1380,25 @@ def rule(ctx, a):
                                 for ac in acls:
                                     if pg_name and pg_name in (ac.get("match") or ""):
                                         pg_acls.append(ac)
+                            # Direction-aware: inbound (inbound->sec) must be to-lport, outbound (sec->out) must be from-lport
+                            _dir_raw_for_acl = (prov.get("direction") or "").lower()
+                            _is_inbound_acl = "in" in _dir_raw_for_acl and "out" not in _dir_raw_for_acl
+                            _expect_dir = "to-lport" if _is_inbound_acl else "from-lport"
+                            _expect_inport = "outport" if _is_inbound_acl else "inport"
+                            # filter pg_acls to matching direction (unless intra/isolation where both dirs possible)
+                            if fam.lower() != "isolation" and intra_str != "intra":
+                                _filtered_by_dir = []
+                                for _ac in pg_acls:
+                                    _d = (_ac.get("direction") or "").lower()
+                                    _m = (_ac.get("match") or "").lower()
+                                    if _expect_dir in _d or _expect_inport in _m:
+                                        _filtered_by_dir.append(_ac)
+                                    elif "from-lport" in _d and "to-lport" in _d:
+                                        _filtered_by_dir.append(_ac)
+                                # only apply if we got matches, otherwise keep all (fallback for display)
+                                if _filtered_by_dir:
+                                    pg_acls = _filtered_by_dir
+
                             # Strict verification: expected = actual relevant ACL prios (peer IP intersect), not predicted band
                             # This eliminates 116 lenient mismatches where predicted 1055/1080 ≠ OVN 1075/1097
                             relevant_for_verdict = []
@@ -1601,6 +1633,46 @@ def rule(ctx, a):
                     _dir_norm = "intra"
                 elif not _dir_norm:
                     _dir_norm = "outbound"
+            # display-aware local/peer: outbound local=secured (sec->out), inbound local=peer (inbound->sec)
+            # per user: loc should be secured in outbound only; flip for inbound
+            _display_port_set = port_set_uuid
+            _display_pg_name = pg_name
+            _display_peer_ps = peer_ps_uuids or []
+            _display_src_ips = src_ips or []
+            _display_peer_ips = peer_ips or []
+            _display_vnics = vnics or []
+            _display_peer_vnics = peer_vnics or []
+            _display_src_vms = _src_vm_details
+            _display_peer_vms = _peer_vm_details
+            _display_pg = pg_name
+            if _dir_norm == "inbound" and fam.lower() != "isolation" and intra_str != "intra":
+                # inbound: show inbound->sec, so local = endpoint (peer), peer = secured
+                if peer_ps_uuids:
+                    _display_port_set = peer_ps_uuids[0]
+                    _display_peer_ps = [port_set_uuid] if port_set_uuid else []
+                    _display_src_ips = peer_ips or []
+                    _display_peer_ips = src_ips or []
+                    _display_vnics = peer_vnics or []
+                    _display_peer_vnics = vnics or []
+                    _display_src_vms = _peer_vm_details
+                    _display_peer_vms = _src_vm_details
+                    try:
+                        _display_pg = _pg_name_for_port_set(_display_port_set, pg_map) if _display_port_set else pg_name
+                    except Exception:
+                        _display_pg = pg_name
+                elif peer_ips or peer_cidrs:
+                    # address_set peer (no port_set) – swap IPs/CIDRs for display
+                    _display_port_set = ""
+                    _display_pg = ""
+                    _display_peer_ps = [port_set_uuid] if port_set_uuid else []
+                    _display_src_ips = peer_ips or peer_cidrs or []
+                    _display_peer_ips = src_ips or []
+                    _display_vnics = []
+                    _display_peer_vnics = vnics or []
+                    _display_src_vms = []
+                    _display_peer_vms = _src_vm_details
+                    # keep peer_cidrs swapped for log
+                    _display_peer_cidrs = src_ips or []  # not used but keep
             rows.append({
                 "policy": prov.get("policy_name") or prov.get("policy_uuid") or "",
                 "policy_uuid": prov.get("policy_uuid") or "",
@@ -1622,11 +1694,14 @@ def rule(ctx, a):
                 "direction": prov.get("direction") or "",
                 "direction_norm": _dir_norm,
                 "action": prov.get("action") or "",
-                "port_set": port_set_uuid,
-                "peer_port_sets": peer_ps_uuids or [],
-                "peer_port_set": peer_ps_uuids[0] if peer_ps_uuids else "",
+                "port_set": _display_port_set,
+                "peer_port_sets": _display_peer_ps or [],
+                "peer_port_set": _display_peer_ps[0] if _display_peer_ps else "",
                 "service_group": svc_str,
-                "pg_name": pg_name or "",
+                "pg_name": _display_pg or pg_name or "",
+                # keep verification PG (always secured) for OVN lookup separate
+                "verify_pg_name": pg_name or "",
+                "verify_port_set": port_set_uuid,
                 "entity_type": prov.get("entity_type") or "",
                 "component_role": prov.get("component_role") or "",
                 "refs": prov.get("refs") or [],
