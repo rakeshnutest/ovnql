@@ -600,13 +600,15 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
             lines.append(f"  ovn: {r.get('ovn','')}  pg_acls={r.get('ovn_acl_count',0)}")
             all_pg_acls = r.get("pg_acls") or r.get("ovn_acls") or []
             if all_pg_acls:
-                # readable ACL table like `verify acl` – parse match via ovnql.match + ovnql.report.acl_tables
+                # 1) raw OVN as stored in NB – exact match string for audit/debugging
+                lines.append(f"    OVN raw ({len(all_pg_acls)} ACLs on this PG):")
+                for acl in all_pg_acls:
+                    lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
+                    lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
+                # 2) human-readable interpretation – parsed via ovnql.match + report.acl_tables (like `verify acl`)
                 try:
                     from .. import report as _report
                     from ..match import Names, resolve as _resolve
-                    # build Names for match resolution: address sets + port groups
-                    # sets: address_set name -> list of CIDRs (from OVN Address_Sets as fetched)
-                    # Build Names from as_map + pg_map (passed to _write_rule_logs)
                     _sets = {}
                     if as_map:
                         for _k, _v in as_map.items():
@@ -614,16 +616,13 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                                 _sets[_k] = list(_v.get("addresses") or []) if isinstance(_v, dict) else []
                             except Exception:
                                 pass
-                    # Keep groups empty so inport==@pg is shown as uses=@pg and src_ip stays "any" (avoid derived "none" when members unknown)
                     _groups = {}
                     names = Names(_sets, _groups, {})
-                    # convert raw NB ACL dicts to report-ready rows via resolve()
                     _rows = []
                     for _acl in all_pg_acls:
                         _match = _acl.get("match") or ""
-                        _dir_raw = (_acl.get("direction") or "").lower()  # from-lport / to-lport
+                        _dir_raw = (_acl.get("direction") or "").lower()
                         _dir = "out" if "from" in _dir_raw else "in" if "to" in _dir_raw else _dir_raw
-                        # label/nb_hint for tracing
                         _label = _acl.get("label")
                         _hint = _acl.get("nb_hint") or (_acl.get("_uuid") or "")[:8]
                         try:
@@ -653,19 +652,13 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                                 "uses": _uses, "label": _label, "nb_hint": _hint,
                             })
                     if _rows:
-                        # use report.acl_tables for exact verify acl layout
+                        lines.append(f"    Human-readable (parsed match → from/to IP/proto/port):")
                         _tbl_lines = _report.acl_tables(_rows, full=True, what="this PG", empty=False)
                         for _tl in _tbl_lines:
-                            # indent under rule block
                             for _sub in _tl.split("\n"):
                                 lines.append(f"    {_sub}" if _sub else "")
-                    else:
-                        for acl in all_pg_acls:
-                            lines.append(f"    OVN ACL prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
                 except Exception:
-                    for acl in all_pg_acls:
-                        lines.append(f"    OVN ACL prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
-                        lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
+                    pass
             else:
                 lines.append(f"    (no OVN ACL directly on PG – ACL may be on peer PG or logical switch)")
             lines.append(f"  conclusion: {r['verdict']} – {r.get('reason','')}")
