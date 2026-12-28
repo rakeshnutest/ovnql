@@ -713,9 +713,17 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                 relevant_acls = []
                 for _ac in all_pg_acls:
                     _m = _ac.get("match") or ""
-                    # direction must match rule's direction (outbound->from-lport, inbound->to-lport)
+                    # direction must match rule's direction (outbound->from-lport only, inbound->to-lport only)
                     _want = (r.get("direction_norm") or r.get("direction") or "").lower()
-                    _is_out = "out" in _want or "from" in str(_ac.get("direction") or "").lower()
+                    _want_out = "out" in _want
+                    _want_in = "in" in _want and not _want_out  # kIn / inbound ; avoid "in" matching inside "out"
+                    # handle ambiguous (no direction) -> allow both
+                    if _want_out or _want_in:
+                        _d = (str(_ac.get("direction") or "")).lower()
+                        if _want_out and "from" not in _d:
+                            continue
+                        if _want_in and "to" not in _d:
+                            continue
                     # check Address_Set intersection with peer_ips
                     _toks = _re.findall(r"\$address_set_[a-f0-9_]+", _m)
                     if not _toks:
