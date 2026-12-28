@@ -631,6 +631,29 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
             if r.get("intra_trace"):
                 lines.append(f"  intra trace: {r['intra_trace']}")
             lines.append(f"  expected prio/rank: {r.get('priority','')} / {r.get('rank','')}  expected={r.get('expected','')}")
+            # For FAIL: print the exact expected OVN rule that should exist and what's missing
+            if r.get("verdict") == "FAIL":
+                try:
+                    _exp_prio = r.get("priority") or "?"
+                    _exp_pg = r.get("pg_name") or r.get("port_set") or "?"
+                    _exp_proto = r.get("proto") or r.get("service_group") or "any"
+                    _exp_peer = r.get("peer_port_sets") or (r.get("peer_cidrs") or [])
+                    _exp_peer_ips = r.get("peer_ips") or []
+                    _exp_dir = r.get("direction_norm") or r.get("direction") or "to-lport/from-lport"
+                    _exp_flags = f"ipv6={r.get('ipv6')} ipv6_only={r.get('ipv6_only')} hitlog={r.get('is_policy_hitlog_enabled')} is_system={r.get('is_system_policy')}"
+                    _act_prios = sorted(set(str(a.get("priority")) for a in (r.get("pg_acls") or [])))
+                    lines.append(f"  EXPECTED OVN rule (missing): action={'drop' if (r.get('family') or '').lower()=='isolation' else 'allow-related'} prio in [{_exp_prio}] on PG {_exp_pg} dir={_exp_dir} proto={_exp_proto} peer={_exp_peer[:2] if len(_exp_peer)>2 else _exp_peer} peer_ips={_exp_peer_ips[:3]}{'...' if len(_exp_peer_ips)>3 else ''} flags({_exp_flags})")
+                    if not r.get("pg_acls"):
+                        lines.append(f"  MISSING: no OVN ACL on PG {_exp_pg} – expected prio [{_exp_prio}] not found (PG exists={r.get('in_atlas')})")
+                    else:
+                        lines.append(f"  MISSING: expected prio [{_exp_prio}] not present among actual prios [{', '.join(_act_prios) if _act_prios else 'none'}] on PG {_exp_pg} – check proto/peer/IP mismatch")
+                    # also show expected match template
+                    _exp_match = f"inport == @port_group_{_exp_pg[11:21] if _exp_pg.startswith('port_group_') else _exp_pg[:8]}" if "in" in _exp_dir.lower() or "to" in _exp_dir.lower() else f"outport == @port_group_{_exp_pg[11:21] if _exp_pg.startswith('port_group_') else _exp_pg[:8]}"
+                    if _exp_peer_ips:
+                        _exp_match += f" && ip4.dst == { _exp_peer_ips[0] }/{'...' if len(_exp_peer_ips)>1 else '32'}"
+                    lines.append(f"  EXPECTED match template: { _exp_match } && { _exp_proto }  (verify against `ovn-nbctl acl-list` for PG)")
+                except Exception as _e:
+                    lines.append(f"  EXPECTED OVN rule: prio {r.get('priority')} on {r.get('pg_name')} proto {r.get('proto')} (failed to render: {_e})")
             lines.append(f"  ovn: {r.get('ovn','')}  pg_acls={r.get('ovn_acl_count',0)}")
             all_pg_acls = r.get("pg_acls") or r.get("ovn_acls") or []
             # evidence subset: only the ACL(s) that actually prove this rule (keep output simple)
@@ -1292,7 +1315,12 @@ def rule(ctx, a):
                 elif pg_acls:
                     _ovn_log_acls = pg_acls[:3]
                 elif pg_name and pg_name in pg_map:
-                    # no pg_acls but PG exists – show empty (ACL on LS)
+                    _ovn_log_acls = []
+            else:
+                # FAIL/SKIP: keep pg_acls as evidence of what's actually there (to compare vs expected)
+                if pg_acls:
+                    _ovn_log_acls = pg_acls[:3]
+                elif pg_name and pg_name in pg_map:
                     _ovn_log_acls = []
             # collect full filter criteria + VM→VM for logs
             _egs = prov.get("eg_details") or []
