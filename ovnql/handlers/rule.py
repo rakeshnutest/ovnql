@@ -844,8 +844,8 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
         def _rich_name(r):
             ru = r.get("rule_uuid") or r.get("port_set") or "norule"
             pol = r.get("policy") or r.get("policy_uuid") or "unknown"
-            # sanitize policy: keep alnum, replace rest with _, truncate 32
-            safe_pol = re.sub(r"[^A-Za-z0-9]+", "_", pol).strip("_")[:32] or "unknown"
+            # sanitize policy: keep alnum, replace rest with _ (keep full name, limit 64 to avoid fs edge)
+            safe_pol = re.sub(r"[^A-Za-z0-9]+", "_", pol).strip("_")[:64] or "unknown"
             fam = (r.get("family_norm") or r.get("family") or r.get("rule_kind") or "app").lower()
             fam = re.sub(r"[^a-z0-9]+","_", fam).strip("_") or "app"
             # map long kinds to short
