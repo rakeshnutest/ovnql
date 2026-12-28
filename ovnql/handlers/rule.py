@@ -693,16 +693,25 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                         cand = [ac for ac in all_pg_acls if _dir_ok(ac)]
                         evidence_acls = cand[:2] if cand else all_pg_acls[:2]
             if all_pg_acls:
-                # 1) raw OVN as stored in NB – exact match string for audit/debugging (evidence only, not all 31)
-                shown = len(evidence_acls)
+                # 1) raw OVN as stored in NB – full dump in rule file (all 15/31 on PG), not trimmed
+                # Always show full list in per-rule file; console view already trims via --limit
+                full_acls = all_pg_acls
+                shown = len(full_acls)
                 total = len(all_pg_acls)
-                suffix = f" (showing {shown} evidence of {total} on PG)" if shown < total else ""
-                lines.append(f"    OVN raw{suffix}:")
-                for acl in evidence_acls:
-                    lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
-                    lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
-                if total > shown:
-                    lines.append(f"      ... +{total - shown} more ACLs on PG (see full dump with --detail or /tmp/rule_match_logs/per-rule)")
+                # Keep evidence marker if this block is evidence-filtered, but list all
+                if evidence_acls and len(evidence_acls) < total:
+                    lines.append(f"    OVN raw (full {total} on PG — {len(evidence_acls)} in expected prio/direction marked *):")
+                    evidence_ids = {str(a.get('_uuid'))+str(a.get('priority')) for a in evidence_acls}
+                    for acl in full_acls:
+                        is_ev = (str(acl.get('_uuid'))+str(acl.get('priority'))) in evidence_ids
+                        mark = " *evidence" if is_ev else ""
+                        lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}{mark}")
+                        lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
+                else:
+                    lines.append(f"    OVN raw (full {total} on PG):")
+                    for acl in full_acls:
+                        lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
+                        lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
                 # 2) human-readable interpretation – parsed via ovnql.match + report.acl_tables (like `verify acl`)
                 try:
                     from .. import report as _report
@@ -717,8 +726,8 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                     _groups = {}
                     names = Names(_sets, _groups, {})
                     _rows = []
-                    # human table also only for evidence (not all 31)
-                    for _acl in evidence_acls:
+                    # human table: full dump of all ACLs on PG (not trimmed)
+                    for _acl in full_acls:
                         _match = _acl.get("match") or ""
                         _dir_raw = (_acl.get("direction") or "").lower()
                         _dir = "out" if "from" in _dir_raw else "in" if "to" in _dir_raw else _dir_raw
