@@ -560,7 +560,18 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
             # explicit local/peer port_set IDs + IPs + service group as requested
             try:
                 lines.append(f"  local  port_set: {r.get('port_set','') or '-'}  pg: {r.get('pg_name','') or '-'}  IPs: {r.get('src_ips') or []}")
-                lines.append(f"  peer   port_set(s): {r.get('peer_port_sets') or r.get('peer_port_set') or []}  peer IPs: {r.get('peer_ips') or []}")
+                pps = r.get('peer_port_sets') or []
+                if pps:
+                    if len(pps) == 1:
+                        lines.append(f"  peer   port_set: {pps[0]}  peer IPs: {r.get('peer_ips') or []}")
+                    else:
+                        lines.append(f"  peer   port_set(s) ({len(pps)}): {pps}  peer IPs: {r.get('peer_ips') or []}")
+                elif r.get('peer_ips'):
+                    lines.append(f"  peer   port_set: (address_set)  peer IPs/CIDRs: {r.get('peer_ips') or []}")
+                    if r.get('peer_cidrs'):
+                        lines.append(f"         peer address_set: {r.get('peer_cidrs')}")
+                else:
+                    lines.append(f"  peer   port_set: -  peer IPs: []")
                 lines.append(f"  service group: {r.get('proto','') or r.get('service_group','') or 'any'}  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
             except Exception:
                 pass
@@ -990,27 +1001,84 @@ def rule(ctx, a):
             src_ips = []
             for v in vnics:
                 src_ips.extend(ips_for_vnic(v))
-            # For allow rules, we need to find peer port_set (other prov with same policy)
-            # Simplified: if this prov is dest (secured_group), peer is src port_set in same policy
+            # Peer is the other component in this rule (1 per rule) — not all peers in policy
             peer_vnics = []
             peer_ips = []
-            # Find peer provs in same policy_uuid
-            peers = policy_provs.get(prov.get("policy_uuid") or "", [])
-            # peer is other prov with same policy but different port_set
             peer_ps_uuids = []
-            for pp in peers:
-                if pp.get("port_set","").lower() != low:
-                    # treat as peer
-                    plow = pp.get("port_set","").lower()
-                    if pp.get("port_set") and pp.get("port_set") not in peer_ps_uuids:
-                        peer_ps_uuids.append(pp.get("port_set"))
-                    pv = ps_vnic_map.get(plow, [])
-                    peer_vnics.extend(pv)
-            for v in peer_vnics:
-                peer_ips.extend(ips_for_vnic(v))
+            peer_cidrs = []
+            comps = prov.get("all_rule_components") or []
+            # Find local component (port_set == low) and peer component
+            peer_comp = None
+            for c in comps:
+                if (c.get("port_set") or "").lower() != low and c.get("port_set"):
+                    # candidate peer with explicit port_set
+                    peer_comp = c
+                    break
+            # If no explicit peer port_set (e.g. address_set peer), pick the non-local component
+            if not peer_comp:
+                for c in comps:
+                    if (c.get("port_set") or "").lower() != low:
+                        peer_comp = c
+                        break
+            if peer_comp and peer_comp.get("port_set"):
+                plow = peer_comp["port_set"].lower()
+                peer_ps_uuids = [peer_comp["port_set"]]
+                peer_vnics = ps_vnic_map.get(plow, [])
+                for v in peer_vnics:
+                    peer_ips.extend(ips_for_vnic(v))
+            elif peer_comp:
+                # address_set / subnet peer — extract CIDRs from eg_details address_blocks
+                for eg in (peer_comp.get("eg_details") or []):
+                    for b in (eg.get("allowed_address_blocks") or eg.get("address_blocks") or []):
+                        if isinstance(b, dict):
+                            cidr = b.get("cidr") or b.get("address") or str(b)
+                        else:
+                            cidr = str(b)
+                        if cidr and cidr not in peer_cidrs:
+                            peer_cidrs.append(cidr)
+                # Also check OVN ACL's address_set for this PG as peer IPs fallback
+                # peer_ips will be filled later from ACL resolve if empty
+                peer_ips = peer_cidrs[:]
+            else:
+                # Fallback: if no component peer (e.g. isolation missing peer_comp), use policy peers
+                # For isolation: keep many; for others: 1
+                peers = policy_provs.get(prov.get("policy_uuid") or "", [])
+                # peek family early to decide many vs 1
+                _fam_peek = family_for_prov(prov)
+                if _fam_peek == "Isolation":
+                    for pp in peers:
+                        if pp.get("port_set","").lower() != low and pp.get("port_set") and pp.get("port_set") not in peer_ps_uuids:
+                            peer_ps_uuids.append(pp["port_set"])
+                            plow = pp["port_set"].lower()
+                            for v in ps_vnic_map.get(plow, []):
+                                if v not in peer_vnics:
+                                    peer_vnics.append(v)
+                                    peer_ips.extend(ips_for_vnic(v))
+                else:
+                    for pp in peers:
+                        if pp.get("port_set","").lower() != low and pp.get("port_set"):
+                            peer_ps_uuids = [pp["port_set"]]
+                            plow = pp["port_set"].lower()
+                            peer_vnics = ps_vnic_map.get(plow, [])
+                            for v in peer_vnics:
+                                peer_ips.extend(ips_for_vnic(v))
+                            break
+            # For isolation with single peer_comp but policy has many, expand to all
+            _fam_now = family_for_prov(prov)
+            if _fam_now == "Isolation" and len(peer_ps_uuids) == 1:
+                peers = policy_provs.get(prov.get("policy_uuid") or "", [])
+                for pp in peers:
+                    if pp.get("port_set","").lower() != low and pp.get("port_set") and pp.get("port_set") not in peer_ps_uuids:
+                        peer_ps_uuids.append(pp["port_set"])
+                        plow = pp["port_set"].lower()
+                        for v in ps_vnic_map.get(plow, []):
+                            if v not in peer_vnics:
+                                peer_vnics.append(v)
+                                peer_ips.extend(ips_for_vnic(v))
             # Dedupe
             src_ips = sorted(set(src_ips))
             peer_ips = sorted(set(peer_ips))
+            peer_cidrs = sorted(set(peer_cidrs))
 
             # Intra determination: if both sides have VNICs, compare VPCs
             intra_str = ""
@@ -1167,6 +1235,28 @@ def rule(ctx, a):
                 verdict = "SKIP"
                 reason = "no port_set, no ACL to check"
                 ovn_has_acl = False
+
+            # Enrich peer IPs for address_set peers from OVN ACL address_set (since VNIC list is empty)
+            if not peer_ips and pg_acls and peer_comp and not peer_ps_uuids:
+                try:
+                    import re as _re2
+                    for ac in pg_acls[:4]:
+                        m = ac.get("match") or ""
+                        for token in _re2.findall(r'\$([A-Za-z0-9_]+)', m):
+                            if token in as_map:
+                                cidrs = as_map[token]
+                                if isinstance(cidrs, dict):
+                                    cidrs = cidrs.get("addresses") or []
+                                cidrs = cidrs or []
+                                for c in cidrs:
+                                    if c and c not in peer_ips:
+                                        peer_ips.append(c)
+                                if token not in peer_cidrs:
+                                    peer_cidrs.append(token)
+                    peer_ips = sorted(set(peer_ips))
+                    peer_cidrs = sorted(set(peer_cidrs))
+                except Exception:
+                    pass
 
             # Handle FQDN: if EG is FQDN, IPs are from IDF fqdn:[ip,ip] mapping already via ips_for_vnic (which includes those IPs)
             # No extra handling needed; FQDN EG verify port_set already handles it via policy_scope
