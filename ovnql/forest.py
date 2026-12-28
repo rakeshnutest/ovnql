@@ -121,6 +121,8 @@ FOREST = {
     },
     "verify": {
         "acl": Leaf("security:verify", "verify ACLs between two OVN ports/IPs; checks src outbound + dst inbound for IPv4/IPv6 with proto/ports — `verify acl <SRC> <DST> [--proto tcp --dport 443] [both|one-way]`", "nb"),
+        "rule": Leaf("rule:rule", "verify OVN ACLs match policy intent (IDF-first derive → OVN presence + Cadmus) – per-rule PASS/FAIL with priority/extra/system handling; try --fail --detail", "nb"),
+        "rules": Leaf("rule:rule", "alias of verify rule", "nb"),
         "fns": {
             "flow": Leaf("fns_flow:fns_flow", "verify FNS – discovered Cadmus vs ACL allow/drop; deduped on (src_ip,dst_ip,proto,dport,rule), duplicate-IP via LSP label, --fail for MISMATCH only; default last 1h, window -24h/-2m, --limit OOM cap", "nb"),
         },

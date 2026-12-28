@@ -145,8 +145,8 @@ def _normalize_window_tokens(words):
 def run_pure(path, args, opts, engine):
     """Execute a command using pure Python stdlib."""
     p = tuple(path)
-    # Cadmus and verify-fns-flow are pure-Python handlers that must not hit SQL.
-    if p in (("cadmus", "check"), ("verify", "fns", "flow")):
+    # Cadmus, verify-fns-flow and verify-rule are pure-Python handlers that must not hit SQL.
+    if p in (("cadmus", "check"), ("verify", "fns", "flow"), ("verify", "rule"), ("verify", "rules")):
         try:
             from . import forest as _forest
             from .cli import Context, leaf_parser
