@@ -1,0 +1,64 @@
+# ovnql protocols — separate file, no hardcode. Add new protocol by adding one entry.
+# Loaded by ovnql/handlers/rule.py and policy_scope.py; no code change needed.
+protocols:
+  tcp:
+    ovn_proto: "tcp"
+    port_field: "tcp.dst"
+    port_type: "range"
+    type_code: false
+    aliases: ["kTCP", "TCP", "tcp"]
+    example: "80, 1000-2000, all"
+    description: "TCP ports"
+  udp:
+    ovn_proto: "udp"
+    port_field: "udp.dst"
+    port_type: "range"
+    type_code: false
+    aliases: ["kUDP", "UDP", "udp"]
+    example: "53, 67-68, 9015-9017"
+    description: "UDP ports"
+  icmp:
+    ovn_proto: "icmp4"
+    port_field: "icmp"
+    port_type: "type_code"
+    type_code: true
+    aliases: ["kICMP", "ICMP", "icmp", "icmpv4"]
+    example: "8:0, any:any, 0:0"
+    description: "ICMPv4 type:code"
+  icmp6:
+    ovn_proto: "icmp6"
+    port_field: "icmp6"
+    port_type: "type_code"
+    type_code: true
+    aliases: ["kICMPv6", "ICMPv6", "icmp6"]
+    example: "128:0, any:any"
+    description: "ICMPv6 type:code"
+  sctp:
+    ovn_proto: "sctp"
+    port_field: "sctp.dst"
+    port_type: "range"
+    type_code: false
+    aliases: ["kSCTP", "SCTP", "sctp"]
+    example: "3868"
+    description: "SCTP ports"
+  esp:
+    ovn_proto: "esp"
+    port_field: null
+    port_type: "none"
+    type_code: false
+    aliases: ["kESP", "ESP", "esp"]
+    example: "proto-only"
+    description: "ESP — no ports, proto-only match"
+  ah:
+    ovn_proto: "ah"
+    port_field: null
+    port_type: "none"
+    type_code: false
+    aliases: ["kAH", "AH", "ah"]
+    example: "proto-only"
+    description: "AH — no ports"
+  # future: quic, geneve, etc. — add entry here, no Python change
+
+# Rule-disable future-proof — any of these keys meaning disabled
+rule_disable_keys: ["enabled", "rule_status", "is_enabled", "disabled", "state", "status"]
+rule_disable_values: [false, "disabled", "inactive", 0, "off", "disable"]
