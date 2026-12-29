@@ -840,6 +840,24 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                 for acl in relevant_acls:
                     lines.append(f"      prio={acl.get('priority')} action={acl.get('action')} dir={acl.get('direction')} match={acl.get('match')}")
                     lines.append(f"            _uuid={str(acl.get('_uuid',''))} label={acl.get('label','')} nb_hint={acl.get('nb_hint','')}")
+                # Address_Set contents for this rule (show all IPs behind $address_set refs)
+                try:
+                    import re as _re_as
+                    _seen_as = set()
+                    for _acl in relevant_acls:
+                        for _tok in _re_as.findall(r"\$([A-Za-z0-9_]+)", _acl.get("match") or ""):
+                            if _tok.startswith("address_set_") and _tok not in _seen_as:
+                                _seen_as.add(_tok)
+                                _addrs = []
+                                if as_map and _tok in as_map:
+                                    _v = as_map[_tok]
+                                    _addrs = list(_v.get("addresses") or []) if isinstance(_v, dict) else list(_v or [])
+                                # also fallback to _sets built later
+                                lines.append(f"      address_set {_tok} = {json.dumps(_addrs)[:2000]}  ({len(_addrs)} entries)")
+                    if _seen_as and (r.get('peer_ips') or r.get('peer_cidrs')):
+                        lines.append(f"      peer IPs/CIDRs for this rule: {r.get('peer_ips') or r.get('peer_cidrs')}  (should be subset of above Address_Set or equal)")
+                except Exception:
+                    pass
                 # 2) human-readable interpretation – parsed via ovnql.match + report.acl_tables (like `verify acl`)
                 try:
                     from .. import report as _report
@@ -889,12 +907,32 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                             })
                     if _rows:
                         lines.append(f"    Human-readable (parsed match → from/to IP/proto/port):")
-                        # Clarify INCOMING vs OUTGOING to avoid FROM/TO confusion (user report 2026-12-29)
+                        # Always Local -> Peer explanation per user 2026-12-29:
+                        # inbound: local=inbound VMs, outbound: local=secured, isolation: local->peer drop, intra: same group
                         try:
                             _sample = relevant_acls[0] if relevant_acls else {}
-                            _dir_hint = "INCOMING = packets entering this PG (local dest); FROM IP = peer source that will be "+str(_sample.get('action','evaluated')) if "to" in str(_sample.get('direction','')).lower() else "OUTGOING = packets leaving this PG (local source); TO IP = peer dest"
-                            lines.append(f"    → {_dir_hint}. So: FROM [{_rows[0].get('src_ip','?')[:60]}...] TO this PG {r.get('pg_name','')} => {_sample.get('action','')}")
-                            lines.append(f"    → Opposite direction is enforced by the peer PG's mirrored ACL (see its _0/_1 vice-versa file).")
+                            _act = str(_sample.get('action','') or r.get('action','') or 'evaluated')
+                            _fam_l = (r.get('family') or '').lower()
+                            _dir_n = (r.get('direction_norm') or r.get('direction') or '').lower()
+                            _intra_l = (r.get('intra') or '').lower()
+                            _local_ips = r.get('src_ips') or []
+                            _peer_ips = r.get('peer_ips') or []
+                            if _fam_l == 'isolation':
+                                lines.append(f"    → ISOLATION: traffic FROM local (this PG {r.get('pg_name','')} { _local_ips }) TO peer ({ _peer_ips }) will be DROP (bidirectional).")
+                                lines.append(f"    → This PG's ACL below (to-lport prio { _sample.get('priority','?')} drop) enforces peer→local; peer PG's mirror ACL enforces local→peer (see its _0/_1 vice-versa file).")
+                            elif 'in' in _dir_n and 'out' not in _dir_n:
+                                # inbound: local is inbound endpoint
+                                lines.append(f"    → INBOUND: traffic FROM local (inbound VMs) { _local_ips } TO peer (secured {r.get('peer_port_sets') or r.get('peer_ips')}) will be { _act } via to-lport ACL on peer PG (shown below, outport == @peer PG, src == local).")
+                                lines.append(f"    → So: Local to Peer as required (local=inbound, peer=secured). Opposite direction is separate outbound rule.")
+                            elif 'out' in _dir_n:
+                                lines.append(f"    → OUTBOUND: traffic FROM local (secured {r.get('port_set','')}) { _local_ips } TO peer { _peer_ips } will be { _act } via from-lport ACL on this PG (inport == @local).")
+                                lines.append(f"    → So: Local to Peer as required (local=secured, peer=outside).")
+                            elif _intra_l == 'intra':
+                                lines.append(f"    → INTRA: traffic within same VPC/network FROM local { _local_ips } TO peer { _peer_ips } (same group – local and peer are same logical group) will be { _act }.")
+                                lines.append(f"    → Both local and peer are same VPC membership, ACL enforces intra-group allow.")
+                            else:
+                                lines.append(f"    → Traffic FROM local { _local_ips } TO peer { _peer_ips } will be { _act } (local->peer).")
+                                lines.append(f"    → OVN {'to-lport' if 'to' in str(_sample.get('direction','')).lower() else 'from-lport'} ACL below implements this: FROM [{_rows[0].get('src_ip','?')[:60]}] TO this PG => {_act}")
                         except Exception:
                             pass
                         _tbl_lines = _report.acl_tables(_rows, full=True, what="this PG", empty=False)
