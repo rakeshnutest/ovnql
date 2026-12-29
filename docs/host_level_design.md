@@ -1,40 +1,45 @@
 # Host-Level Rule Mapping — Experimental Design
 
-Goal: understand how many ACLs/rules route to each host, which policy pushes them.
+Goal: understand how many ACLs/rules route to each host, which policy pushes them, plus L2 and routing at each level without double-counting.
 
 ## Concepts (plain terms)
 - **Host** = AHV node (chassis = hostname + tunnel_ip).
-- **Port_Group (PG)** = `where rule applied` = secured group. Lives on a host iff at least one VM/NIC in that PG is scheduled on that host.
+- **Port_Group (PG)** = `where rule applied` = secured group. Lives on a host iff at least one VM/NIC in that PG is scheduled on that host (via SB Port_Binding.chassis).
 - **Address_Set ($…)** = `set of peer IPs` ($b1a2ece4 v4 + $d0166a6e v6 CVM pair = one logical peer `$PEER`).
 - **ACL** = OVN enforcement on a PG (priority 31500 system, 1097 QS, 1090 QF, 1050 App, 1000 drop).
-- **Routing** = `Logical_Router` / `Logical_Router_Port` / `Logical_Router_Policy` / `NAT` / `Static_Route` + `Logical_Switch` that are bound to host via gateway_chassis / chassis.
+- **L2** = `Logical_Switch` + `Logical_Switch_Port` (vif/router/localnet) + FDB/MAC_Binding.
+- **Routing (L3)** = `Logical_Router` / `Logical_Router_Port` / `Logical_Router_Static_Route` / `Logical_Router_Policy (PBR)` / `NAT` / `HA_Chassis_Group`.
 
 ## Data sources (live-only OVNQL_PURE=1, host from SB)
-- OVN SB (authoritative for host placement): `Chassis` / `Chassis_Private` (chassis id → hostname + tunnel_ip + nb_cfg), `Port_Binding.chassis` (logical port → host where its datapath is bound). A PG lives on host H iff at least one `Port_Group.ports` logical port has `Port_Binding.chassis == H` (or via tunnel_key/dp key).
-- OVN NB: `Port_Group` (acls + ports), `ACL` (priority/dir/match + $PEER), `Logical_Router`, `Logical_Switch`, `Logical_Router_Policy`, `Logical_Router_Static_Route`, `NAT`, `Gateway_Chassis`, `HA_Chassis_Group`.
-- IDF (enrichment only, not placement): `atlas_port_by_uuid` (ip_address_list + discovered_ipv6 for peer IP display), `atlas_port_set_by_uuid`, `verify_portsets` provenance_map (PG→policy/rule for which-policy attribution). VM `node` is NOT used for host mapping.
+- SB (authoritative for host): `Chassis` / `Chassis_Private` + `Encap.ip`, `Port_Binding.chassis` → host. PG lives on H iff `Port_Group.ports ∩ ports_on_H ≠ ∅`.
+- NB: `Port_Group` (acls+ports), `ACL` (+$PEER), `Logical_Switch`, `Logical_Switch_Port` (type vif/router/localnet), `Logical_Router` (ports/policies/static_routes/nat), `Logical_Router_Port`, `Logical_Router_Static_Route`, `Logical_Router_Policy` (PBR), `NAT`, `HA_Chassis_Group`, `FDB`, `MAC_Binding`.
+- IDF enrichment only: `atlas_port` for VM name, `verify_portsets` provenance_map PG→policy.
 
-## Per-host derivation
-For each SB chassis `H` (hostname + tunnel_ip from `Chassis`):
-1. **Ports on H**: `Port_Binding.chassis == H` → set `ports_on_H`. Also map `Logical_Switch_Port ↔ Port_Binding` via name.
-2. **PGs on H**: `Port_Group.ports ∩ ports_on_H ≠ ∅` → PG is present on H. Count distinct PGs. (A PG with ports on 2 hosts appears on both.)
-3. **ACLs on H**: union of `pg_map[pg].acls` for PGs on H. Split by `priority band` (RANK_TABLE) and by `policy family` (QS/QF/App/Isolation/SS/system) via provenance_map.
-4. **Rules on H**: IDF provenance rows where `verify_pg_name` in PGs-on-H. One rule → one OVN ACL verification (from-lport on src PG + to-lport on dst PG) but host sees only the side it hosts. Show **rule-level break**: each rule that contributed at least one ACL to H, with policy_type/scope/priority/peer.
-5. **Routing on H**: LR/LRP that are gateway-chassis active on H (via `Gateway_Chassis.chassis` + `HA_Chassis_Group` priority), plus LS that contains a port on H. Count LRP + NAT + static_routes on those LRs.
+## Per-level derivation (bottom-up distinct union — no double count)
+- **Port**: 1 PG (or 0) → ACLs = len(PG.acls); PBR = 0.
+- **VM**: ports (usually 1-2 via tag) → ACLs = ∪ ports' ACLs; PBR = 0 (inherited).
+- **Host (chassis via SB)**: VMs on that chassis (Port_Binding.chassis == H) → ACLs = ∪ VMs' ACLs; L2 = {switches that have a PB on H}.
+- **Switch (LS)**: hosts on it → ACLs = ∪ hosts' ACLs; L2 = vif/router/localnet counts + FDB; PBR = router's PBR if attached.
+- **Router (LR)**: switches via LRP→LSP router-port → PBR = len(LR.policies), static = len(LR.static_routes), nat = len(LR.nat), LRP = len(LR.ports); ACLs = ∪ switches' ACLs; L2 = Σ switches' LSP.
+- **Policy**: routers that contain a PG owned by policy → ACLs = ∪ routers' ACLs for that policy; L2/L3 roll up similarly.
+- **PC**: totals distinct: policies, routers, switches, LSP (vif/router/localnet), hosts, VMs, ports, PGs, ACLs, PBR, static.
 
-## Output — `verify host` (experimental)
-Columns: `host chassis hostname tunnel_ip PGs ACLs hosts_rule_count hosts_routing_count policies`
-Detail lines (per-host, rule-level break):
-- `PG port_group_… (VMs: pc1_… on H, peer: …)` → `ACLs prio 1090 dir from-lport tcp 9001 $PEER (b1a2ece4 v4 + d0166a6e v6)` → `Policy pc1_vlan_vdi_policy_1_without_nf (59757938) scope kAllVlan rank 5`
-- `Routing LR lr-… (gateway on H) policies 2 nat 3 static 5`
+Higher level = distinct union of children's sets, not sum of child counts. Example: ACL on 2 ports of same VM counts once at VM; ACL on 2 VMs of same switch counts once at switch.
+
+## Output — `verify host|hierarchy` tree
+```
+PC 10.35.138.217 policies 14 routers 5 switches 33 LSP 290(vif 253/router 28/localnet 9) hosts 3 VMs 56 ports 325 PGs 121 ACLs 1567 PBR 12 static 16 NAT 0
+ └─ policy ... rules 61 PGs 8 ACLs 89 ← union of routers below
+     └─ router router_fdc... lrp 7 PBR 3 static 4 ACLs 312 switches 7 ← union of switches
+         └─ switch network_... PBR 3 ACLs 45 L2 vif 12/router 2/localnet 1 FDB 18 hosts 2 ← union of hosts
+             └─ host Caesars11-1 tunnel 10.35.140.65 ACLs 89 L2 switches 5 VMs 27 ← union of VMs
+                 └─ VM pc1... ACLs 12 ports 2 PGs 2 ← union of ports
+                     └─ port port_... PG ... ACLs 12 peer $PEER
+```
+All numbers shown at each level plus `← sum of X below (distinct)` annotation to prove rollup.
 
 ## Logging
-`--log-dir /tmp/rule_match_logs` writes `host_summary.log` (one line per host: PGs, ACLs, rules, routing, policies) + `host_detail.log` (rule-level break per host).
+`--log-dir /tmp/rule_match_logs` → `hierarchy.log` (tree) + `hierarchy_detail.log` (flat rows).
 
-## Rank mapping (already in verify rule)
+## Rank mapping
 14:31500 13:1097/1095 12:1092/1090 11:1080 10:1077 9:1075/1074 8:1073/1071 7:1065 6:1064/1060 5:1055/1052/1050 4:1047/1045 3:1005 2:1004 1:1001 0:1000
-
-## Notes
-- IPv6 dual AS counted as one logical peer ($PEER).
-- QF both-sides (kQuarantine) PGs appear on both hosts that hold either side.
-- `experimental` branch only; docs stay generic, no `ovnql` in customer Jira.
