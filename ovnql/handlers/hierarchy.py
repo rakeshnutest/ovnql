@@ -33,19 +33,28 @@ def _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid):
     # Chassis
     chassis_by_uuid={}
     chassis_by_name={}
+    chassis_by_hostname={}
     for ch in (sb.get('Chassis') or []):
         uid=_parse_uuid(ch.get('_uuid')); name=ch.get('name') or uid; hostname=ch.get('hostname') or name
         rec={'name':name,'hostname':hostname,'chassis_uuid':uid,'tunnel_ip':None}
         if uid: chassis_by_uuid[uid]=rec
         if name: chassis_by_name[name]=rec
+        if hostname: chassis_by_hostname[hostname]=rec
     for ec in (sb.get('Encap') or []):
         cname=ec.get('chassis_name'); ip=ec.get('ip')
+        # cname is chassis _uuid in NB notation (e.g. chassis name field which is UUID-like)
         if cname and ip and cname in chassis_by_name: chassis_by_name[cname]['tunnel_ip']=ip
+        # also check uuid direct
+        if cname and ip and cname in chassis_by_uuid: chassis_by_uuid[cname]['tunnel_ip']=ip
     port_to_host={}
+    port_to_hostname={}
     for pb in (sb.get('Port_Binding') or []):
         lp=pb.get('logical_port') or ''
         cid=_parse_uuid(pb.get('chassis'))
-        if lp and cid and cid in chassis_by_uuid: port_to_host[lp]=chassis_by_uuid[cid]['name']
+        if lp and cid and cid in chassis_by_uuid:
+            rec=chassis_by_uuid[cid]
+            port_to_host[lp]=rec['name']
+            port_to_hostname[lp]=rec['hostname']
     # LSP/LS/LR indexing
     lsp_by_name={}
     lsp_uuid_to_name={}
@@ -111,17 +120,22 @@ def _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid):
             for key in (raw_pg, pg_name):
                 for pr in provs: pg_to_policies[key].add((pr.get('policy_uuid') or '', pr.get('policy_name') or ''))
     except: pass
-    # Switch -> hosts via SB binding
+    # Switch -> hosts via SB binding (store hostname for display, plus chassis name for tunnel lookup)
     switch_to_hosts=defaultdict(set)
+    switch_to_hostnames=defaultdict(set)
     for sw, puuids in ls_ports.items():
         for pu in puuids:
             lsp_name=lsp_uuid_to_name.get(pu)
             if not lsp_name: continue
             h=port_to_host.get(lsp_name)
+            hn=port_to_hostname.get(lsp_name)
             if h: switch_to_hosts[sw].add(h)
+            if hn: switch_to_hostnames[sw].add(hn)
             for child in [lsp.get('name') for lsp in (nb.get('Logical_Switch_Port') or []) if lsp.get('parent_name')==lsp_name]:
                 h2=port_to_host.get(child)
                 if h2: switch_to_hosts[sw].add(h2)
+                hn2=port_to_hostname.get(child)
+                if hn2: switch_to_hostnames[sw].add(hn2)
     # Build leaf rows: PC -> router -> switch -> host -> VM -> port -> PG
     rows=[]
     all_switches=sorted(set(ls_by_name.keys()) | set(switch_to_hosts.keys()))
@@ -143,10 +157,14 @@ def _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid):
             lrp_disp=", ".join(n for n in lrp_names[:2])
             hosts_here=switch_to_hosts.get(sw) or {None}
             for host_name in sorted(list(hosts_here), key=lambda x: str(x)):
+                # host_name is chassis name (UUID-like c24c4cd4...); resolve via chassis_by_name or chassis_by_hostname
                 host_rec=chassis_by_name.get(host_name, {}) if host_name else {}
+                if not host_rec and host_name:
+                    host_rec=chassis_by_hostname.get(host_name, {})
                 hostname=host_rec.get('hostname') or (host_name or '-')
                 tunnel_ip=host_rec.get('tunnel_ip') or '-'
-                chassis_id=host_name or '-'
+                chassis_id=host_rec.get('name') or host_name or '-'
+                # for display keep hostname, but store chassis uuid as chassis_id for short id
                 ports_on_switch=[]
                 for pu in (ls_ports.get(sw) or []):
                     lsp_name=lsp_uuid_to_name.get(pu)
@@ -189,7 +207,7 @@ def _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid):
                         if not vm_name:
                             vm_name=_map_get(lsp_by_name.get(port_name,{}).get('external_ids')).get('neutron:port_name') or port_name
                         rows.append({'pc':pc_vip,'pc_ip':pc_ip,'policy':pol_disp,'policy_uuid':pol_uuid,'router':lr_name or '(no-router)','router_uuid':_parse_uuid(lr.get('_uuid')) if lr else '','lrp':lrp_disp,'switch':sw,'host':hostname,'chassis':chassis_id,'tunnel_ip':tunnel_ip,'vm':vm_name if isinstance(vm_name,str) else str(vm_name)[:48],'port':port_name,'pg':pg_name,'acls_on_pg':acl_cnt,'peer':peer})
-    return rows, chassis_by_name, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts
+    return rows, chassis_by_name, chassis_by_hostname, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts, switch_to_hostnames
 
 @handler(arg('--log-dir', dest='log_dir', metavar='DIR', help='log dir'), arg('--tree', dest='tree', action='store_true', help='also print PC→policy→router→switch→host→VM→port tree with counts'))
 def hierarchy(ctx,a):
@@ -220,7 +238,12 @@ def hierarchy(ctx,a):
     acl_by_uuid={_parse_uuid(ac.get('_uuid')):ac for ac in (nb.get('ACL') or []) if _parse_uuid(ac.get('_uuid'))}
     pc_vip=os.environ.get('OVNQL_PC_VIP','10.35.138.217')
     pc_ip=os.environ.get('OVNQL_PC_IP','10.35.138.216')
-    rows, chassis_by_name, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts = _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid)
+    rows, chassis_by_name, chassis_by_hostname, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts, switch_to_hostnames = _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid)
+    # also get hostname-indexed chassis for tunnel lookup
+    chassis_by_hostname={}
+    for k,v in chassis_by_name.items():
+        hn=v.get('hostname')
+        if hn: chassis_by_hostname[hn]=v
     sw_l2={}
     # Build helper maps for L2 if not already
     _lsp_by_uuid={}
@@ -257,20 +280,44 @@ def hierarchy(ctx,a):
             'acl_direct': len(_parse_uuid_set(ls.get('acls'))),
             'other_config': _map_get(ls.get('other_config')),
         }
-    # SB FDB / MAC_Binding per datapath (L2 learning)
+    # SB FDB per datapath via tunnel_key (Datapath_Binding.tunnel_key == FDB.dp_key)
+    tunnel_key_by_ls={}
+    dp_uuid_by_ls={}
+    for dpb in (sb.get('Datapath_Binding') or []):
+        tk=dpb.get('tunnel_key')
+        ls_name=_map_get(dpb.get('external_ids')).get('logical-switch') or _map_get(dpb.get('external_ids')).get('name') or dpb.get('external_ids_logical_switch')
+        # fallback: use external_ids name if logical-switch missing for LS type
+        if not ls_name:
+            # try name2
+            ls_name=_map_get(dpb.get('external_ids')).get('name2')
+        if ls_name and tk is not None:
+            # map logical-switch UUID to LS name via ls_by_name reverse? Instead use DPB name field
+            # DPB external_ids name is LS name already (e.g. network_046c...)
+            # but also store tunnel_key
+            # The FDB dp_key is tunnel_key, so we can map FDB.dp_key -> LS name via tunnel_key
+            # Keep both maps
+            dpb_name=_map_get(dpb.get('external_ids')).get('name') or ls_name
+            if dpb_name:
+                tunnel_key_by_ls[dpb_name]=tk
+                dp_uuid_by_ls[dpb_name]=_parse_uuid(dpb.get('_uuid'))
+    # FDB counts per LS via tunnel_key
+    fdb_by_ls=defaultdict(int)
     fdb_by_dp=defaultdict(int)
     for fdb in (sb.get('FDB') or []):
-        dp=_parse_uuid(fdb.get('dp')) or fdb.get('dp_key')
-        fdb_by_dp[str(dp)]+=1
+        dp_key=fdb.get('dp_key')
+        if dp_key is not None:
+            fdb_by_dp[str(dp_key)]+=1
+            # find LS by tunnel_key
+            for ls_name, tk in tunnel_key_by_ls.items():
+                if tk==dp_key:
+                    fdb_by_ls[ls_name]+=1
+                    break
     mac_by_dp=defaultdict(int)
     for mb in (sb.get('MAC_Binding') or []):
         dp=_parse_uuid(mb.get('datapath')) or mb.get('dp_key')
         mac_by_dp[str(dp)]+=1
-    # Datapath_Binding logical_switch -> dp uuid
-    dp_by_ls={}
-    for dpb in (sb.get('Datapath_Binding') or []):
-        ls_name=_map_get(dpb.get('external_ids')).get('logical-switch') or dpb.get('external_ids_logical_switch')
-        if ls_name: dp_by_ls[ls_name]=_parse_uuid(dpb.get('_uuid'))
+    # legacy dp_by_ls for compatibility (uuid)
+    dp_by_ls=dp_uuid_by_ls
     # Build human tree text with counts at each level (distinct union = no double-count)
     tree_lines=[]
     try:
@@ -331,23 +378,26 @@ def hierarchy(ctx,a):
             for hi,host_name in enumerate(hosts_ordered):
                     is_last_host = hi==len(hosts_ordered)-1
                     host_prefix = r_prefix + ("   " if is_last_host else "│  ")
-                    host_rec=chassis_by_name.get(host_name,{})
+                    # host_name in rows is hostname (Caesars11-1), resolve via chassis_by_hostname then fallback to name
+                    host_rec=chassis_by_hostname.get(host_name,{}) or chassis_by_name.get(host_name,{})
                     hostname=host_rec.get('hostname') or host_name or '-'
-                    chassis_id=host_name or '-'
+                    chassis_id=host_rec.get('name') or host_name or '-'
                     tun=host_rec.get('tunnel_ip') or '-'
                     hrs_host = [x for x in rrs if x['host']==host_name]
                     host_acls=len(set(aid for x in hrs_host for aid in (pg_acls.get(x['pg']) or []))) if hrs_host else 0
                     host_rules=len(hrs_host)
                     tree_lines.append(f"   {r_prefix}{'└─' if is_last_host else '├─'} host {hostname} chassis {chassis_id[:8]} tunnel {tun}  rules {host_rules} ACLs {host_acls} ← PC->router->host (host gets routes via switch->router)")
-                    # router detail under host
+                    # router detail under host — skip redundant second router if L2-only
                     r_detail_prefix = host_prefix
-                    # all switches for this router that involve this host (or all if no host filter)
-                    host_switches=[sw for sw in nb_switches if host_name in switch_to_hosts.get(sw,set())]
+                    host_switches=[sw for sw in nb_switches if host_name in (switch_to_hostnames.get(sw,set()) or switch_to_hosts.get(sw,set()))]
                     if not host_switches:
                         host_switches=nb_switches
                     bgp = l3.get('static',0)
                     ha2 = l3.get('ha') or '-'
-                    tree_lines.append(f"   {host_prefix}├─ router {rname} [detail]  all switch {len(nb_switches)} [{', '.join(nb_switches[:4])}{'...' if len(nb_switches)>4 else ''}] host switches {len(host_switches)} PBR {l3.get('pbr',0)} ACL {router_acls} BGP(static {bgp}) NAT {l3.get('nat',0)} LB {l3.get('lb',0)} HA {str(ha2)[:12]} lrp {l3.get('lrp',0)} ← router(all switch, PBR, ACL, BGP, NAT, LB, HA)")
+                    if rname=='(no-router)':
+                        tree_lines.append(f"   {host_prefix}├─ L2-only (no L3 gateway)  switches {len(host_switches)} PBR 0 BGP 0 NAT 0 LB 0 ← host L2 stretch")
+                    else:
+                        tree_lines.append(f"   {host_prefix}├─ router {rname} [detail]  all switch {len(nb_switches)} [{', '.join(nb_switches[:4])}{'...' if len(nb_switches)>4 else ''}] host switches {len(host_switches)} PBR {l3.get('pbr',0)} ACL {router_acls} BGP(static {bgp}) NAT {l3.get('nat',0)} LB {l3.get('lb',0)} HA {str(ha2)[:12]} lrp {l3.get('lrp',0)} ← router(all switch, PBR, ACL, BGP, NAT, LB, HA)")
                     for si,sw in enumerate(sorted(host_switches)):
                         is_last_sw = si==len(host_switches)-1
                         sw_prefix2 = r_detail_prefix + "│  " if not is_last_host else r_detail_prefix + "   "
@@ -358,8 +408,12 @@ def hierarchy(ctx,a):
                         stretch = "stretched" if len(switch_to_hosts.get(sw,set()))>1 else "local"
                         sw_acls=len(set(aid for x in swrs for aid in (pg_acls.get(x['pg']) or []))) if swrs else 0
                         sw_rules=len(swrs)
-                        dp=fdb_by_dp.get(str(dp_by_ls.get(sw,''))) if sw in dp_by_ls else 0
-                        tree_lines.append(f"   {r_detail_prefix}   {'└─' if is_last_sw else '├─'} switch {sw}  ACL {sw_acls} (direct {extra.get('acl_direct',0)}) L2 vif {l2.get('vif',0)}/router {l2.get('router',0)}/localnet {l2.get('localnet',0)} total {l2.get('total',0)} stretch {stretch} DNS {extra.get('dns',0)} DHCP 0 LB {extra.get('lb',0)} QoS {extra.get('qos',0)} FDB {fdb_by_dp.get(str(dp_by_ls.get(sw,'')),0)} rules {sw_rules} ← switch(ACL, L2, L2 stretch, LB, DNS, DHCP, QoS, FDB)")
+                        # FDB per LS via tunnel_key mapping
+                        fdb_cnt_ls=fdb_by_ls.get(sw,0)
+                        # stretch: count distinct hosts across SB that have bindings on this switch
+                        hosts_on_sw=len(switch_to_hostnames.get(sw,set()) or switch_to_hosts.get(sw,set()))
+                        stretch = "stretched" if hosts_on_sw>1 else "local" if hosts_on_sw==1 else "unbound"
+                        tree_lines.append(f"   {r_detail_prefix}   {'└─' if is_last_sw else '├─'} switch {sw}  ACL {sw_acls} (direct {extra.get('acl_direct',0)}) L2 vif {l2.get('vif',0)}/router {l2.get('router',0)}/localnet {l2.get('localnet',0)} total {l2.get('total',0)} stretch {stretch} ({hosts_on_sw} hosts) DNS {extra.get('dns',0)} DHCP 0 LB {extra.get('lb',0)} QoS {extra.get('qos',0)} FDB {fdb_cnt_ls} rules {sw_rules} ← switch(ACL, L2, L2 stretch, LB, DNS, DHCP, QoS, FDB)")
                         if not swrs:
                             continue
                         by_vm=defaultdict(list)
@@ -367,15 +421,14 @@ def hierarchy(ctx,a):
                         for vi,(vm, vrs) in enumerate(sorted(by_vm.items())):
                             is_last_vm = vi==len(by_vm)-1
                             vm_acls=len(set(aid for x in vrs for aid in (pg_acls.get(x['pg']) or [])))
-                            fdb_cnt=fdb_by_dp.get(str(dp_by_ls.get(sw,'')),0)
-                            mac_cnt=mac_by_dp.get(str(dp_by_ls.get(sw,'')),0)
-                            tree_lines.append(f"   {r_detail_prefix}   {'   ' if is_last_sw else '│  '}{'└─' if is_last_vm else '├─'} VM {vm[:40]}  ACL {vm_acls} L2 learning FDB {fdb_cnt} MAC {mac_cnt} ports {len(set(x['port'] for x in vrs))} rules {len(vrs)} ← VM(ACL, L2 learning)")
+                            # VM FDB is per-switch LS FDB (L2 learning domain is the switch)
+                            tree_lines.append(f"   {r_detail_prefix}   {'   ' if is_last_sw else '│  '}{'└─' if is_last_vm else '├─'} VM {vm[:40]}  ACL {vm_acls} L2 learning FDB {fdb_cnt_ls} ports {len(set(x['port'] for x in vrs))} rules {len(vrs)} ← VM(ACL, L2 learning)")
                             for pj,(port, prs2) in enumerate(sorted({r['port']: [] for r in vrs}.items())):
                                 port_rows=[x for x in vrs if x['port']==port]
                                 for r in port_rows:
                                     is_last_port = pj==len(by_vm)-1 and r==port_rows[-1]
                                     pol_tag = f"policy {r['policy']} " if r['policy'] else ""
-                                    tree_lines.append(f"   {r_detail_prefix}   {'   ' if is_last_sw else '│  '}{'   ' if is_last_vm else '│  '}{'└─' if is_last_port else '├─'} port {port[:40]}  ACL {r['acls_on_pg']} L2 learning FDB {fdb_cnt} MAC {mac_cnt} peer {r['peer']} PG {r['pg']} {pol_tag}[port ACL + L2 learning]")
+                                    tree_lines.append(f"   {r_detail_prefix}   {'   ' if is_last_sw else '│  '}{'   ' if is_last_vm else '│  '}{'└─' if is_last_port else '├─'} port {port[:40]}  ACL {r['acls_on_pg']} L2 learning FDB {fdb_cnt_ls} peer {r['peer']} PG {r['pg']} {pol_tag}[port ACL + L2 learning]")
     except Exception as e:
         import traceback; tree_lines.append(f"[tree build error {e} {traceback.format_exc()[:500]}]")
     # Logging
@@ -392,7 +445,11 @@ def hierarchy(ctx,a):
             pp.joinpath('hierarchy_detail.log').write_text("\n".join(dlines))
     except: pass
     cols={'pc':'VARCHAR','pc_ip':'VARCHAR','policy':'VARCHAR','policy_uuid':'VARCHAR','router':'VARCHAR','router_uuid':'VARCHAR','lrp':'VARCHAR','switch':'VARCHAR','host':'VARCHAR','chassis':'VARCHAR','tunnel_ip':'VARCHAR','vm':'VARCHAR','port':'VARCHAR','pg':'VARCHAR','acls_on_pg':'INTEGER','peer':'VARCHAR'}
-    q=rows_query(cols, rows)
-    if getattr(a,'tree', False):
-        q.text="\n".join(tree_lines)
+    _tree_text="\n".join(tree_lines)
+    _tree_copy=list(tree_lines)
+    def _text(rows, full):
+        # verify host/hierarchy always show tree, even without --tree flag
+        return _tree_text
+    q=rows_query(cols, rows, text=_text)
+    q._tree_text=_tree_copy
     return q
