@@ -889,6 +889,14 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                             })
                     if _rows:
                         lines.append(f"    Human-readable (parsed match → from/to IP/proto/port):")
+                        # Clarify INCOMING vs OUTGOING to avoid FROM/TO confusion (user report 2026-12-29)
+                        try:
+                            _sample = relevant_acls[0] if relevant_acls else {}
+                            _dir_hint = "INCOMING = packets entering this PG (local dest); FROM IP = peer source that will be "+str(_sample.get('action','evaluated')) if "to" in str(_sample.get('direction','')).lower() else "OUTGOING = packets leaving this PG (local source); TO IP = peer dest"
+                            lines.append(f"    → {_dir_hint}. So: FROM [{_rows[0].get('src_ip','?')[:60]}...] TO this PG {r.get('pg_name','')} => {_sample.get('action','')}")
+                            lines.append(f"    → Opposite direction is enforced by the peer PG's mirrored ACL (see its _0/_1 vice-versa file).")
+                        except Exception:
+                            pass
                         _tbl_lines = _report.acl_tables(_rows, full=True, what="this PG", empty=False)
                         for _tl in _tbl_lines:
                             for _sub in _tl.split("\n"):
