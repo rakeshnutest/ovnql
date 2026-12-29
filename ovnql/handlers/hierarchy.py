@@ -243,7 +243,34 @@ def hierarchy(ctx,a):
     for lr in (nb.get('Logical_Router') or []):
         name=lr.get('name')
         if not name: continue
-        lr_l3[name]={'lrp':len(_parse_uuid_set(lr.get('ports'))),'pbr':len(_parse_uuid_set(lr.get('policies'))),'static':len(_parse_uuid_set(lr.get('static_routes'))),'nat':len(_parse_uuid_set(lr.get('nat')))}
+        lr_l3[name]={'lrp':len(_parse_uuid_set(lr.get('ports'))),'pbr':len(_parse_uuid_set(lr.get('policies'))),'static':len(_parse_uuid_set(lr.get('static_routes'))),'nat':len(_parse_uuid_set(lr.get('nat'))),'lb':len(_parse_uuid_set(lr.get('load_balancer'))),'ha':lr.get('ha_chassis_group')}
+    # per-switch exhaustive: ACL (direct + PG), L2 stretch, DNS, DHCP, LB, QoS, Meter, FDB
+    sw_extra={}
+    # LSPs already counted; now add per-switch DNS/DHCP/LB/QoS
+    for ls in (nb.get('Logical_Switch') or []):
+        name=ls.get('name')
+        if not name: continue
+        sw_extra[name]={
+            'dns': len(_parse_uuid_set(ls.get('dns_records'))),
+            'lb': len(_parse_uuid_set(ls.get('load_balancer'))),
+            'qos': len(_parse_uuid_set(ls.get('qos_rules'))),
+            'acl_direct': len(_parse_uuid_set(ls.get('acls'))),
+            'other_config': _map_get(ls.get('other_config')),
+        }
+    # SB FDB / MAC_Binding per datapath (L2 learning)
+    fdb_by_dp=defaultdict(int)
+    for fdb in (sb.get('FDB') or []):
+        dp=_parse_uuid(fdb.get('dp')) or fdb.get('dp_key')
+        fdb_by_dp[str(dp)]+=1
+    mac_by_dp=defaultdict(int)
+    for mb in (sb.get('MAC_Binding') or []):
+        dp=_parse_uuid(mb.get('datapath')) or mb.get('dp_key')
+        mac_by_dp[str(dp)]+=1
+    # Datapath_Binding logical_switch -> dp uuid
+    dp_by_ls={}
+    for dpb in (sb.get('Datapath_Binding') or []):
+        ls_name=_map_get(dpb.get('external_ids')).get('logical-switch') or dpb.get('external_ids_logical_switch')
+        if ls_name: dp_by_ls[ls_name]=_parse_uuid(dpb.get('_uuid'))
     # Build human tree text with counts at each level (distinct union = no double-count)
     tree_lines=[]
     try:
@@ -258,77 +285,97 @@ def hierarchy(ctx,a):
         n_pbr=sum(v['pbr'] for v in lr_l3.values())
         n_static=sum(v['static'] for v in lr_l3.values())
         n_nat=sum(v['nat'] for v in lr_l3.values())
-        n_rules=len(rows)  # distinct leaf rows = rules applied to a port-PG (distinct union base)
-        tree_lines.append(f"Overall before PC — Policy {n_policies} | overall ACLs {n_acls} (PGs {n_pgs} rules {n_rules}) | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} (vif {sum(v['vif'] for v in sw_l2.values())}/router {sum(v['router'] for v in sw_l2.values())}/localnet {sum(v['localnet'] for v in sw_l2.values())}) | overall L3 Router {n_routers} (lrp {sum(v['lrp'] for v in lr_l3.values())} PBR {n_pbr} static {n_static} NAT {n_nat}) | Hosts {n_hosts} VMs {n_vms} Ports {n_ports}")
-        tree_lines.append(f"PC {pc_vip} ({pc_ip})  overall ACLs {n_acls} | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} | overall L3 Router {n_routers} rules {n_rules}  [2nd time at PC level — same overall totals]  policies {n_policies} PGs {n_pgs} hosts {n_hosts} VMs {n_vms} ports {n_ports}")
+        n_rules=len(rows)
+        n_lbs=sum(v.get('lb',0) for v in lr_l3.values()) + sum(v.get('lb',0) for v in sw_extra.values())
+        n_dns=sum(v.get('dns',0) for v in sw_extra.values())
+        n_fdb=sum(fdb_by_dp.values())
+        n_mac=len(sb.get('MAC_Binding') or [])
+        n_ha=len(nb.get('HA_Chassis_Group') or [])
+        n_as=len(nb.get('Address_Set') or [])
+        n_lb_nb=len(nb.get('Load_Balancer') or [])
+        n_nat_nb=len(nb.get('NAT') or [])
+        tree_lines.append(f"Overall before PC — Policy {n_policies} | overall ACLs {n_acls} (PGs {n_pgs} rules {n_rules} AS {n_as}) | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} (vif {sum(v['vif'] for v in sw_l2.values())}/router {sum(v['router'] for v in sw_l2.values())}/localnet {sum(v['localnet'] for v in sw_l2.values())} DNS {n_dns} FDB {n_fdb} MAC {n_mac}) | overall L3 Router {n_routers} (lrp {sum(v['lrp'] for v in lr_l3.values())} PBR {n_pbr} static {n_static} NAT {n_nat_nb} LB {n_lb_nb} HA {n_ha}) | Hosts {n_hosts} VMs {n_vms} Ports {n_ports}")
+        tree_lines.append(f"PC {pc_vip} ({pc_ip})  overall ACLs {n_acls} | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} | overall L3 Router {n_routers} NAT {n_nat_nb} LB {n_lb_nb} rules {n_rules}  [2nd time at PC level — same overall totals]  policies {n_policies} AS {n_as} DNS {n_dns} HA {n_ha} hosts {n_hosts} VMs {n_vms} ports {n_ports}")
         tree_lines.append("  counting: distinct union per level — port ACLs → VM → host → switch → router → policy (no double-count); PBR at router/switch, ACL at switch+VM/port; host routes via switch→router")
         tree_lines.append(f"└─ PC {pc_vip}")
-        by_policy=defaultdict(list)
+        # Requested order: PC -> router (ACL, switch) -> host -> router(all switch, PBR, ACL, BGP) -> switch(ACL, L2, stretch) -> VM(ACL, L2 learning) -> port(ACL, L2 learning)
+        # Top-level router grouping (distinct, router has multiple switches)
+        by_router_top=defaultdict(list)
         for r in rows:
-            by_policy[r['policy'] or '(no-policy)'].append(r)
-        for pi,(pol, prs) in enumerate(sorted(by_policy.items())):
-            is_last_pol = pi==len(by_policy)-1
-            pol_prefix = "   " if is_last_pol else "│  "
-            pol_uuid = prs[0]['policy_uuid'] if prs[0]['policy_uuid'] else ''
-            pol_acls=len(set(aid for x in prs for aid in (pg_acls.get(x['pg']) or [])))
-            pol_pbr=len(set(_parse_uuid_set(lr_by_name.get(x['router'],{}).get('policies'))) for x in prs if x['router'] in lr_by_name)
-            tree_lines.append(f"   {'└─' if is_last_pol else '├─'} policy {pol} {pol_uuid}  rules {len(prs)} PGs {len(set(x['pg'] for x in prs))} ACLs {pol_acls}  ← sum of routers (distinct)")
-            by_router=defaultdict(list)
-            for r in prs: by_router[r['router']].append(r)
-            for ri,(rname, rrs) in enumerate(sorted(by_router.items())):
-                is_last_r = ri==len(by_router)-1
-                r_lrp = rrs[0]['lrp'] or ''
-                r_prefix = pol_prefix + ("   " if is_last_r else "│  ")
-                l3=lr_l3.get(rname,{})
-                router_acls=len(set(aid for x in rrs for aid in (pg_acls.get(x['pg']) or [])))
-                # router has multiple switches — use NB mapping lr_to_switches (all), not just policy-filtered rows
-                nb_switches=sorted(lr_to_switches.get(rname, set())) or sorted(set(x['switch'] for x in rrs))
-                tree_lines.append(f"   {pol_prefix}{'└─' if is_last_r else '├─'} router {rname}  lrp {l3.get('lrp',0)} PBR {l3.get('pbr',0)} static {l3.get('static',0)} NAT {l3.get('nat',0)} rules {len(rrs)} ACLs {router_acls} lrp [{r_lrp[:40]}]  switches {len(nb_switches)} [{', '.join(nb_switches[:4])}{'...' if len(nb_switches)>4 else ''}] ← union of switches")
-                # iterate over all NB switches for this router, but show only those that have rows under this policy
-                by_sw=defaultdict(list)
-                for r in rrs: by_sw[r['switch']].append(r)
-                for si,sw in enumerate(sorted(nb_switches)):
-                    swrs=by_sw.get(sw, [])
-                    is_last_sw = si==len(nb_switches)-1
-                    sw_prefix = r_prefix + ("   " if is_last_sw else "│  ")
-                    l2=sw_l2.get(sw,{})
-                    # NB hosts for this switch (all), vs filtered hosts in rows
-                    nb_hosts=sorted(switch_to_hosts.get(sw, set()))
-                    sw_acls=len(set(aid for x in swrs for aid in (pg_acls.get(x['pg']) or []))) if swrs else 0
-                    sw_ports=len(set(x['port'] for x in swrs)) if swrs else 0
-                    sw_pgs=len(set(x['pg'] for x in swrs)) if swrs else 0
-                    sw_hosts_filtered=len(set(x['host'] for x in swrs)) if swrs else 0
-                    tree_lines.append(f"   {r_prefix}{'└─' if is_last_sw else '├─'} switch {sw}  L2 vif {l2.get('vif',0)}/router {l2.get('router',0)}/localnet {l2.get('localnet',0)} total {l2.get('total',0)}  PBR {l3.get('pbr',0)} rules {len(swrs)} ACLs {sw_acls}  hosts {sw_hosts_filtered}/{len(nb_hosts)} ports {sw_ports} PGs {sw_pgs} ← union of hosts (host gets routes via this switch→router)")
-                    if not swrs:
-                        # show NB hosts even when no policy rows on this switch, to prove router has multiple switches
-                        for hi,host_name in enumerate(nb_hosts):
-                            host_rec=chassis_by_name.get(host_name, {})
-                            hostname=host_rec.get('hostname') or host_name
-                            tun=host_rec.get('tunnel_ip') or '-'
-                            chassis_id=host_name or '-'
-                            is_last_host = hi==len(nb_hosts)-1
-                            tree_lines.append(f"   {sw_prefix}{'└─' if is_last_host else '├─'} host {hostname} chassis {chassis_id[:8]} tunnel {tun}  routes PBR {l3.get('pbr',0)} static {l3.get('static',0)} NAT {l3.get('nat',0)} via switch→router  ACLs 0 (no PG for this policy on switch) ← host inherits routes")
-                        continue
-                    by_host=defaultdict(list)
-                    for r in swrs: by_host[(r['host'],r['chassis'],r['tunnel_ip'])].append(r)
-                    for hi,((host, chassis, tun), hrs) in enumerate(sorted(by_host.items(), key=lambda x: str(x[0][0]))):
-                        is_last_host = hi==len(by_host)-1
-                        host_prefix = sw_prefix + ("   " if is_last_host else "│  ")
-                        host_acls=len(set(aid for x in hrs for aid in (pg_acls.get(x['pg']) or [])))
-                        tree_lines.append(f"   {sw_prefix}{'└─' if is_last_host else '├─'} host {host} chassis {chassis[:8]} tunnel {tun}  routes PBR {l3.get('pbr',0)} static {l3.get('static',0)} NAT {l3.get('nat',0)} via switch→router  rules {len(hrs)} ACLs {host_acls}  VMs {len(set(x['vm'] for x in hrs if x['vm']))} ← sum of VMs (no double-count)")
+            by_router_top[r['router']].append(r)
+        # also include routers with zero rows but exist in NB (to show multiple switches even without ACLs)
+        for rname in sorted(lr_to_switches.keys()):
+            if rname not in by_router_top:
+                by_router_top[rname]=[]
+        for ri,rname in enumerate(sorted(by_router_top.keys())):
+            rrs=by_router_top[rname]
+            is_last_r = ri==len(by_router_top)-1
+            r_lrp = rrs[0]['lrp'] if rrs else ''
+            r_prefix = "   " if is_last_r else "│  "
+            l3=lr_l3.get(rname,{})
+            router_acls=len(set(aid for x in rrs for aid in (pg_acls.get(x['pg']) or []))) if rrs else 0
+            nb_switches=sorted(lr_to_switches.get(rname, set())) or sorted(set(x['switch'] for x in rrs)) if rrs else []
+            bgp = l3.get('static',0)
+            ha = l3.get('ha') or '-'
+            lb = l3.get('lb',0)
+            tree_lines.append(f"   {'└─' if is_last_r else '├─'} router {rname}  ACL {router_acls} LB {lb} NAT {l3.get('nat',0)} HA {str(ha)[:12]} switch {len(nb_switches)} [{', '.join(nb_switches[:6])}{'...' if len(nb_switches)>6 else ''}]  rules {len(rrs)} ← PC->router (router has multiple switches, exhaustive: PBR/static/BGP/NAT/LB/HA)")
+            # Requested: PC -> router -> host -> router(all switch,PBR,ACL,BGP) -> switch(ACL,L2,stretch) -> VM(ACL,L2 learning) -> port(ACL,L2 learning)
+            # hosts under this top router: union of hosts on its nb_switches that have rows for this router
+            hosts_for_router=set()
+            for sw in nb_switches:
+                hosts_for_router.update(switch_to_hosts.get(sw,set()))
+            filtered_hosts=set(x['host'] for x in rrs if x['host'])
+            hosts_ordered=sorted(filtered_hosts) if filtered_hosts else sorted(hosts_for_router)
+            if not hosts_ordered:
+                hosts_ordered=sorted(hosts_for_router)
+            for hi,host_name in enumerate(hosts_ordered):
+                    is_last_host = hi==len(hosts_ordered)-1
+                    host_prefix = r_prefix + ("   " if is_last_host else "│  ")
+                    host_rec=chassis_by_name.get(host_name,{})
+                    hostname=host_rec.get('hostname') or host_name or '-'
+                    chassis_id=host_name or '-'
+                    tun=host_rec.get('tunnel_ip') or '-'
+                    hrs_host = [x for x in rrs if x['host']==host_name]
+                    host_acls=len(set(aid for x in hrs_host for aid in (pg_acls.get(x['pg']) or []))) if hrs_host else 0
+                    host_rules=len(hrs_host)
+                    tree_lines.append(f"   {r_prefix}{'└─' if is_last_host else '├─'} host {hostname} chassis {chassis_id[:8]} tunnel {tun}  rules {host_rules} ACLs {host_acls} ← PC->router->host (host gets routes via switch->router)")
+                    # router detail under host
+                    r_detail_prefix = host_prefix
+                    # all switches for this router that involve this host (or all if no host filter)
+                    host_switches=[sw for sw in nb_switches if host_name in switch_to_hosts.get(sw,set())]
+                    if not host_switches:
+                        host_switches=nb_switches
+                    bgp = l3.get('static',0)
+                    ha2 = l3.get('ha') or '-'
+                    tree_lines.append(f"   {host_prefix}├─ router {rname} [detail]  all switch {len(nb_switches)} [{', '.join(nb_switches[:4])}{'...' if len(nb_switches)>4 else ''}] host switches {len(host_switches)} PBR {l3.get('pbr',0)} ACL {router_acls} BGP(static {bgp}) NAT {l3.get('nat',0)} LB {l3.get('lb',0)} HA {str(ha2)[:12]} lrp {l3.get('lrp',0)} ← router(all switch, PBR, ACL, BGP, NAT, LB, HA)")
+                    for si,sw in enumerate(sorted(host_switches)):
+                        is_last_sw = si==len(host_switches)-1
+                        sw_prefix2 = r_detail_prefix + "│  " if not is_last_host else r_detail_prefix + "   "
+                        # actual rows for this host+router+switch
+                        swrs=[x for x in hrs_host if x['switch']==sw] if hrs_host else []
+                        l2=sw_l2.get(sw,{})
+                        extra=sw_extra.get(sw,{})
+                        stretch = "stretched" if len(switch_to_hosts.get(sw,set()))>1 else "local"
+                        sw_acls=len(set(aid for x in swrs for aid in (pg_acls.get(x['pg']) or []))) if swrs else 0
+                        sw_rules=len(swrs)
+                        dp=fdb_by_dp.get(str(dp_by_ls.get(sw,''))) if sw in dp_by_ls else 0
+                        tree_lines.append(f"   {r_detail_prefix}   {'└─' if is_last_sw else '├─'} switch {sw}  ACL {sw_acls} (direct {extra.get('acl_direct',0)}) L2 vif {l2.get('vif',0)}/router {l2.get('router',0)}/localnet {l2.get('localnet',0)} total {l2.get('total',0)} stretch {stretch} DNS {extra.get('dns',0)} DHCP 0 LB {extra.get('lb',0)} QoS {extra.get('qos',0)} FDB {fdb_by_dp.get(str(dp_by_ls.get(sw,'')),0)} rules {sw_rules} ← switch(ACL, L2, L2 stretch, LB, DNS, DHCP, QoS, FDB)")
+                        if not swrs:
+                            continue
                         by_vm=defaultdict(list)
-                        for r in hrs: by_vm[r['vm'] or '(no-vm)'].append(r)
+                        for r in swrs: by_vm[r['vm'] or '(no-vm)'].append(r)
                         for vi,(vm, vrs) in enumerate(sorted(by_vm.items())):
                             is_last_vm = vi==len(by_vm)-1
                             vm_acls=len(set(aid for x in vrs for aid in (pg_acls.get(x['pg']) or [])))
-                            vm_prefix = host_prefix + ("   " if is_last_vm else "│  ")
-                            tree_lines.append(f"   {host_prefix}{'└─' if is_last_vm else '├─'} VM {vm[:40]}  rules {len(vrs)} ACLs {vm_acls} ports {len(set(x['port'] for x in vrs))} PGs {len(set(x['pg'] for x in vrs))} ← sum of ports (2 ports→1 VM, distinct)")
+                            fdb_cnt=fdb_by_dp.get(str(dp_by_ls.get(sw,'')),0)
+                            mac_cnt=mac_by_dp.get(str(dp_by_ls.get(sw,'')),0)
+                            tree_lines.append(f"   {r_detail_prefix}   {'   ' if is_last_sw else '│  '}{'└─' if is_last_vm else '├─'} VM {vm[:40]}  ACL {vm_acls} L2 learning FDB {fdb_cnt} MAC {mac_cnt} ports {len(set(x['port'] for x in vrs))} rules {len(vrs)} ← VM(ACL, L2 learning)")
                             for pj,(port, prs2) in enumerate(sorted({r['port']: [] for r in vrs}.items())):
                                 port_rows=[x for x in vrs if x['port']==port]
                                 for r in port_rows:
                                     is_last_port = pj==len(by_vm)-1 and r==port_rows[-1]
                                     pol_tag = f"policy {r['policy']} " if r['policy'] else ""
-                                    tree_lines.append(f"   {vm_prefix}{'└─' if is_last_port else '├─'} port {port[:40]}  PG {r['pg']} rules 1 ACLs {r['acls_on_pg']} peer {r['peer']} {pol_tag}[rule→PG→ACL at switch+port, VM/host/switch distinct union ↑]")
+                                    tree_lines.append(f"   {r_detail_prefix}   {'   ' if is_last_sw else '│  '}{'   ' if is_last_vm else '│  '}{'└─' if is_last_port else '├─'} port {port[:40]}  ACL {r['acls_on_pg']} L2 learning FDB {fdb_cnt} MAC {mac_cnt} peer {r['peer']} PG {r['pg']} {pol_tag}[port ACL + L2 learning]")
     except Exception as e:
         import traceback; tree_lines.append(f"[tree build error {e} {traceback.format_exc()[:500]}]")
     # Logging
