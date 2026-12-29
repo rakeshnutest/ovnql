@@ -181,8 +181,8 @@ def verify(ctx,a):
             lines.append('')
             total_ports=sum(2 if nf_to_mode.get(_parse_uuid_val(nf.get('_uuid')))=="inline" else 1 for nf in ovn_nf)
             lines.append(f'Total VMs={len(ovn_nf)} Total ports={total_ports} (inline 2/vtap 1)')
-                        lines.append('Logic: IDF P N_ref -> OVN NFG/NF wiring Active/Standby + steering S')
-                        lines.append('')
+            lines.append('Logic: IDF P N_ref -> OVN NFG/NF wiring Active/Standby + steering S')
+            lines.append('')
             lines.append(f'Verified: {verdict} - {reason}')
             (pp / 'nf_summary.log').write_text(chr(10).join(lines))
             dlines=[]

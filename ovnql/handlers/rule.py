@@ -1122,7 +1122,7 @@ def rule(ctx, a):
         ips = []
         for ap in (idf.get("atlas_port_by_uuid") or {}).values():
             if ap.get("virtual_nic_uuid") == vnic_uuid:
-                for k in ("ip_address_list", "discovered_ipv4_info_list.ip_address", "ip_address"):
+                for k in ("ip_address_list", "discovered_ipv4_info_list.ip_address", "ipv6_address_list", "discovered_ipv6_info_list.ip_address", "ip_address"):
                     v = ap.get(k)
                     if isinstance(v, list):
                         ips.extend([str(x) for x in v if x])
@@ -2165,7 +2165,9 @@ def rule(ctx, a):
                     if "Quarantine" in str(_pr_t.get("policy_name","")) or _pr_t.get("policy_type") in (3,"kQuarantine"):
                         for _ed_t in _pr_t.get("eg_details") or []:
                             if _ed_t.get("is_category"):
+                                # store both raw UUID key and port_group_ variant for matching pg_map
                                 _qf_atlas_pgs.add(_pg_t)
+                                _qf_atlas_pgs.add("port_group_"+_pg_t.replace("-","_"))
                                 break
         except Exception: pass
         for _pg, _all_ids in _pg_to_all.items():
@@ -2175,7 +2177,10 @@ def rule(ctx, a):
             for _uid in list(_all_ids - _covered):
                 _ac_tmp=_uuid_to_acl.get(_uid)
                 if not _ac_tmp: continue
-                _norm=(_ac_tmp.get("match") or "").replace("ip4 &&","").replace("ip6 &&","").replace("ip4","").replace("ip6","").strip()
+                # dedupe v4/v6 pair: same PG/prio/dir/ports but different Address_Set (b1a2ece4 v4 ↔ d0166a6e v6 CVM) counts as one logical peer
+                import re as _re_norm
+                _norm=_re_norm.sub(r"\$address_set_[a-f0-9_]+", "$PEER", (_ac_tmp.get("match") or ""))
+                _norm=_norm.replace("ip4 &&","").replace("ip6 &&","").replace("ip4","").replace("ip6","").strip()
                 _k=(_pg, _ac_tmp.get("priority"), _ac_tmp.get("direction"), _norm)
                 if _k not in _norm_to_uid:
                     _norm_to_uid[_k]=_uid
