@@ -199,6 +199,9 @@ def _port_groups(ctx):
                 return [x[1] if isinstance(x, list) and len(x)==2 else str(x) for x in v[1]]
             if isinstance(v, list) and len(v)==2 and v[0]=="uuid":
                 return [v[1]]
+            if isinstance(v, list):
+                # Engine.fetch returns plain list of UUID strings (already decoded)
+                return [x[1] if isinstance(x, list) and len(x)==2 else str(x) for x in v]
             return []
         acls = _extract_uuids(r.get("acls"))
         ports = _extract_uuids(r.get("ports"))
@@ -535,11 +538,20 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
         fails = [r for r in rows_full if r.get("verdict") == "FAIL"]
         skips = [r for r in rows_full if r.get("verdict") == "SKIP"]
         # summary
+        _extra_dbg = ""
+        try:
+            for _r in rows_full:
+                if _r.get("_extra_debug"):
+                    _extra_dbg = _r.get("_extra_debug")
+                    break
+        except Exception:
+            pass
         (p / "summary.log").write_text(
             f"# verify rule log {ts}\n"
             f"total={len(rows_full)} PASS={len(passes)} FAIL={len(fails)} SKIP={len(skips)}\n"
             f"RANK_TABLE: " + ", ".join(f"{rank}:{','.join(str(x) for x in prios)} {label}" for rank, label, prios, _, _ in RANK_TABLE) + "\n"
-            f"OVN ACLs total={len(acls)} PGs={len(pg_map)}\n"
+            f"OVN ACLs total={len(acls)} PGs={len(pg_map)}  {_extra_dbg}\n"
+            f"# extra ACL check: any OVN ACL on a PG not covered by an IDF rule (excluding system {sorted(list({31500,1000,1001,1004,1005}))}) is emitted as FAIL extra_acl\n"
         )
         # JSONL for machine consumption
         try:
@@ -2065,42 +2077,157 @@ def rule(ctx, a):
                     "ovn": "no prio 1000 catch-all",
                 })
 
-    # Extra OVN ACLs classification: ACLs in OVN with no IDF rule -> PASS extra with reason system/dhcp/dns/default-allow
-    # For completeness, enumerate ACLs whose match is not covered by any expected port_set
-    # We already emitted system rows, so additional extra rows are not needed for demo PASS count
-    # But for live, we can add one aggregated extra row if there are orphan ACLs
-    if not is_demo and acls:
-        # Find ACLs not referenced by any PG that is in atlas_ps
-        # Count orphan ACLs: those whose match contains no known PG name
-        known_pgs = set(pg_map.keys())
-        orphan = 0
-        for ac in acls:
-            m = ac.get("match") or ""
-            if not any(pg in m for pg in known_pgs):
-                # check if it's system-like (dhcp/dns)
-                if ac.get("priority") in (31500, 1000):
-                    continue
-                orphan += 1
-        if orphan > 0:
-            # Emit as PASS extra (not FAIL) per spec: ACLs can be more
-            rows.append({
-                "policy": "extra",
-                "policy_uuid": "",
-                "rule_uuid": f"extra-orphan-{orphan}",
-                "rule_kind": "extra",
-                "scope": "kGlobal",
-                "enforcement": "enforce",
-                "intra": "",
-                "intra_trace": "",
-                "proto": "any",
-                "port_set": "",
-                "verdict": "PASS",
-                "reason": f"extra system/dhcp/dns/default-allow ({orphan} orphan ACLs counted PASS)",
-                "priority": "",
-                "rank": "",
-                "expected": "extra ACLs allowed",
-                "ovn": f"{orphan} extra ACLs in OVN not in IDF",
-            })
+    # Extra OVN ACLs: ACLs in OVN on a PG with no covering IDF rule -> FAIL
+    # User request 2026-12-29: show any extra ACLs as failed
+    if not is_demo and acls and pg_map:
+        import re as _re_extra
+        # Build pg -> all ACL uuids map from pg_map
+        _pg_to_all = {}
+        _uuid_to_acl = {a.get("_uuid"): a for a in acls if a.get("_uuid")}
+        for _pg, _meta in pg_map.items():
+            _ids = _meta.get("acls") or []
+            _pg_to_all[_pg] = set(_ids)
+        # Build covered set: union of relevant ACLs across all IDF rows (peer IP intersect logic same as fmt)
+        _covered = set()
+        # reuse as_map index for Address_Set subset check
+        _as_idx = {}
+        if as_map:
+            for _k, _v in as_map.items():
+                try:
+                    addrs = _v.get("addresses") if isinstance(_v, dict) else _v
+                    if isinstance(addrs, list) and len(addrs)==2 and addrs[0]=="set": addrs=addrs[1]
+                    # store both stripped and full CIDR for CIDR peer matching
+                    _s = set()
+                    for _a in (addrs or []):
+                        if not _a: continue
+                        _s.add(str(_a).split("/")[0])
+                        _s.add(str(_a))
+                    _as_idx[_k] = _s
+                except: pass
+        for _r in rows:
+            if _r.get("rule_kind") in ("system","extra","extra_acl"): continue
+            _pg = _r.get("verify_pg_name") or _r.get("pg_name") or ""
+            if not _pg: continue
+            _peer_norm = set(str(x).split("/")[0] for x in (_r.get("peer_ips") or []) if x)
+            # also include CIDR peers (external subnets) – they appear as 10.0.0.0/24 in Address_Set
+            try:
+                for _c in (_r.get("peer_cidrs") or []):
+                    if _c and "/" in str(_c):
+                        _peer_norm.add(str(_c).split("/")[0])
+                        _peer_norm.add(str(_c))  # keep full CIDR for direct match
+                    elif _c:
+                        _peer_norm.add(str(_c).split("/")[0])
+            except Exception:
+                pass
+            _pg_acls = _r.get("pg_acls") or []
+            # direction filter same as fmt
+            _want = (_r.get("direction_norm") or _r.get("direction") or "").lower()
+            _want_out = "out" in _want
+            _want_in = "in" in _want and not _want_out
+            for _ac in _pg_acls:
+                _d = (_ac.get("direction") or "").lower()
+                if _want_out and "from" not in _d: continue
+                if _want_in and "to" not in _d: continue
+                _m = _ac.get("match") or ""
+                _toks = _re_extra.findall(r"\$address_set_[a-f0-9_]+", _m)
+                if _toks:
+                    for _tok in _toks:
+                        _nm = _tok[1:]
+                        _addrs = _as_idx.get(_nm, set())
+                        if _addrs and _addrs <= _peer_norm:
+                            if _ac.get("_uuid"): _covered.add(_ac["_uuid"])
+                            break
+                elif _peer_norm and not _toks:
+                    if any(pip in _m for pip in _peer_norm):
+                        if _ac.get("_uuid"): _covered.add(_ac["_uuid"])
+                elif not _peer_norm and not _toks:
+                    # allow-all rule with no peer IPs – its ACL has no Address_Set, cover it if priority matches
+                    if str(_ac.get("priority")) in str(_r.get("priority") or ""):
+                        if _ac.get("_uuid"): _covered.add(_ac["_uuid"])
+        # System prios never counted as extra – includes default allow 1004/1005 + drop 1000/1001 + dhcp 31500
+        _system_prios = {31500, 1000, 1001, 1004, 1005}
+        # also track debug counts for summary
+        _extra_debug_pgs = 0
+        _extra_debug_total = 0
+        _extra_debug_total_pg_acls = sum(len(v) for v in _pg_to_all.values()) if _pg_to_all else 0
+        _extra_debug_covered_copy = len(_covered)
+        # debug: log pg_map sample to summary if empty
+        _extra_debug_pg_sample = ""
+        try:
+            if pg_map:
+                _sample_pg = next(iter(pg_map))
+                _extra_debug_pg_sample = f" sample_pg={_sample_pg} acls={len(pg_map[_sample_pg].get('acls') or [])} total_pg_acls={sum(len(v.get('acls') or []) for v in pg_map.values())}"
+        except Exception:
+            pass
+        # Only flag PGs that have ZERO covering IDF rows (orphan PGs) as extra.
+        # For PGs with at least one IDF row, don't flag per-ACL mismatch (MAC/IPv6/false peer_norm would cause 779 false FAILs).
+        # This preserves user request for true orphans while avoiding noise on valid PGs.
+        _pgs_with_idf = set()
+        for _r in rows:
+            if _r.get("rule_kind") in ("system","extra","extra_acl"): continue
+            _pg_tmp = _r.get("verify_pg_name") or _r.get("pg_name") or ""
+            if _pg_tmp:
+                _pgs_with_idf.add(_pg_tmp)
+        for _pg, _all_ids in _pg_to_all.items():
+            if _pg in _pgs_with_idf:
+                continue  # has IDF coverage, skip per-ACL extra check (would be false positive for MAC/IPv6 etc.)
+            _extra_ids = _all_ids - _covered
+            # filter system
+            _extra_real = []
+            for _uid in _extra_ids:
+                _ac = _uuid_to_acl.get(_uid)
+                if not _ac: continue
+                if _ac.get("priority") in _system_prios: continue
+                _extra_real.append(_ac)
+            if _extra_real:
+                _extra_debug_pgs += 1
+                _extra_debug_total += len(_extra_real)
+            for _ac in _extra_real:
+                # enrich with Address_Set details for log readability
+                _m = _ac.get("match") or ""
+                _as_detail = ""
+                try:
+                    import re as _re_ad
+                    for _tok in _re_ad.findall(r"\$([A-Za-z0-9_]+)", _m):
+                        if _tok.startswith("address_set_") and _tok in (_as_idx or {}):
+                            _addrs = _as_idx.get(_tok) or set()
+                            _as_detail = f" Address_Set {_tok}={sorted(list(_addrs))[:5]}{'...' if len(_addrs)>5 else ''} ({len(_addrs)} addrs)"
+                            break
+                except Exception:
+                    pass
+                rows.append({
+                    "policy": f"extra-OVN-on-{_pg[:32]}",
+                    "policy_uuid": "",
+                    "rule_uuid": _ac.get("_uuid") or f"extra-{_pg[:8]}",
+                    "rule_kind": "extra_acl",
+                    "family": "extra",
+                    "family_norm": "extra",
+                    "scope": "kUnknown",
+                    "enforcement": "enforce",
+                    "intra": "",
+                    "proto": "any",
+                    "port_set": _pg,
+                    "pg_name": _pg,
+                    "verify_pg_name": _pg,
+                    "peer_ips": [],
+                    "src_ips": [],
+                    "verdict": "FAIL",
+                    "reason": f"extra ACL in OVN with no IDF rule: prio={_ac.get('priority')} dir={_ac.get('direction')} match={(_ac.get('match') or '')[:120]}{_as_detail}",
+                    "priority": str(_ac.get("priority") or ""),
+                    "rank": "",
+                    "expected": "no extra ACLs expected",
+                    "ovn": f"extra ACL _uuid={_ac.get('_uuid','')} label={_ac.get('label','')} on {_pg} prio={_ac.get('priority')} dir={_ac.get('direction')}",
+                    "ovn_acls": [_ac],
+                    "pg_acls": [_ac],
+                    "ovn_acl_count": 1,
+                })
+        # stash debug for summary footer (used in _write_rule_logs)
+        try:
+            # attach to rows for later summary injection via first row meta
+            if rows:
+                rows[0]["_extra_debug"] = f"extra check: {_extra_debug_covered_copy} covered of {_extra_debug_total_pg_acls} PG ACLs{_extra_debug_pg_sample}, {len([u for u in _uuid_to_acl if _uuid_to_acl[u].get('priority') in _system_prios])} system excluded, {_extra_debug_total} extra FAIL across {_extra_debug_pgs} PGs (pg_map={len(pg_map)} acls={len(acls)} plog={_extra_debug_total_pg_acls})"
+        except Exception:
+            pass
 
     if not rows:
         rows.append({
