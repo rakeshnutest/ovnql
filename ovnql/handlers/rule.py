@@ -2163,12 +2163,10 @@ def rule(ctx, a):
             for _pg_t, _provs_t in (all_info.get("provenance_map") or {}).items():
                 for _pr_t in _provs_t:
                     if "Quarantine" in str(_pr_t.get("policy_name","")) or _pr_t.get("policy_type") in (3,"kQuarantine"):
-                        for _ed_t in _pr_t.get("eg_details") or []:
-                            if _ed_t.get("is_category"):
-                                # store both raw UUID key and port_group_ variant for matching pg_map
-                                _qf_atlas_pgs.add(_pg_t)
-                                _qf_atlas_pgs.add("port_group_"+_pg_t.replace("-","_"))
-                                break
+                        # QF inbound Category → both-sides secured: any QF PG counts (is_category may be missing in provenances)
+                        _qf_atlas_pgs.add(_pg_t)
+                        _qf_atlas_pgs.add("port_group_"+_pg_t.replace("-","_"))
+                        break
         except Exception: pass
         for _pg, _all_ids in _pg_to_all.items():
             if _pg in _pgs_with_idf and _pg not in _qf_atlas_pgs:
