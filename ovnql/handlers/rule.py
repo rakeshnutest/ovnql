@@ -589,11 +589,13 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                 else:
                     lines.append(f"  peer   port_set: -  peer IPs: []")
                 _proto_disp = r.get('proto','') or r.get('service_group','') or 'any'
+                # isolation drop is to-lport: FROM IP is peer (source), local IPs are dest – note this to avoid confusion
+                if (r.get('family') or '').lower() == 'isolation':
+                    lines.append(f"  note: isolation to-lport drop on this PG – OVN FROM IP below is peer source (not local); local IPs are dest")
                 # for readability: any:any (no ports) -> show as any:0-65535 per user request for isolation/app
                 if _proto_disp in ("any", "any:any", "any: any", "") or not (r.get('services') or []):
-                    # keep proto but also note full port range
                     if (r.get('family') or '').lower() == 'isolation':
-                        lines.append(f"  service group: {_proto_disp}  ports=[0-65535]  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
+                        lines.append(f"  service group: {_proto_disp}  ports=[0-65535]  services: {json.dumps(r.get('services') or [], default=str)[:800]}  # OVN local dest IPs {r.get('src_ips') or []} vs FROM peer {r.get('peer_ips') or []}")
                     else:
                         lines.append(f"  service group: {_proto_disp}  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
                 else:
