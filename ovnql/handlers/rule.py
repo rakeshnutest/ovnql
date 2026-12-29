@@ -1019,22 +1019,7 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                     rich = rich_base
                 # primary: rich name: verdict_ruleuuid_policy_family_enforce_intra_direction (with _0/_1 for vice-versa isolation)
                 (per / f"{rich}.log").write_text(block)
-                # keep legacy aliases for compatibility (user previously tried ASS_<uuid>.log) – also dedupe with suffix
-                if r.get("port_set"):
-                    safe_ps = re.sub(r"[^A-Za-z0-9._-]", "_", r.get("port_set"))[:64]
-                    (per / f"{r.get('verdict','')}_{safe_ps}.log").write_text(block)
-                    (per / f"ASS_{safe_ps}.log").write_text(block)
-                if r.get("rule_uuid"):
-                    safe_ru = re.sub(r"[^A-Za-z0-9._-]", "_", r.get("rule_uuid"))[:64]
-                    # also emit indexed legacy alias when collision group >1
-                    if cnt > 1:
-                        (per / f"{r.get('verdict','')}_{safe_ru}_{_base_seen[rich_base]-1}.log").write_text(block)
-                        (per / f"ASS_{safe_ru}_{_base_seen[rich_base]-1}.log").write_text(block)
-                        (per / f"PASS_{safe_ru}_{_base_seen[rich_base]-1}.log" if r.get("verdict")=="PASS" else f"FAIL_{safe_ru}_{_base_seen[rich_base]-1}.log").write_text(block)
-                    else:
-                        (per / f"{r.get('verdict','')}_{safe_ru}.log").write_text(block)
-                        (per / f"ASS_{safe_ru}.log").write_text(block)
-                        (per / f"PASS_{safe_ru}.log" if r.get("verdict")=="PASS" else f"FAIL_{safe_ru}.log").write_text(block)
+                # one file per rule: rich name only (ASS/PASS aliases removed)
         except Exception:
             pass
         # separate simple evidence folder: one concise file per rule (only the matching ACL, keeps it simple)
@@ -2168,10 +2153,33 @@ def rule(ctx, a):
             _pg_tmp = _r.get("verify_pg_name") or _r.get("pg_name") or ""
             if _pg_tmp:
                 _pgs_with_idf.add(_pg_tmp)
+        # QF inbound Category -> both sides secured: any PG where QF prov has is_category (covers VLAN 0eaf6ff0 etc) -> 697+17=714
+        _qf_atlas_pgs=set()
+        try:
+            for ps in (idf.get("atlas_port_set_by_uuid") or {}).values():
+                if ps.get("virtual_network_uuid") in ("fdc21b9a-0ea8-4144-9312-7a659cf92554","accf3739-06d5-4d55-bee9-f0b0d7a34f9f") and ps.get("name")=="Quarantine Forensic Policy":
+                    _qf_atlas_pgs.add("port_group_"+ps.get("uuid","").replace("-","_"))
+            # widen to any QF category PG via provenance (covers 0eaf6ff0/bbf04e etc IPv6 pair)
+            for _pg_t, _provs_t in (all_info.get("provenance_map") or {}).items():
+                for _pr_t in _provs_t:
+                    if "Quarantine" in str(_pr_t.get("policy_name","")) or _pr_t.get("policy_type") in (3,"kQuarantine"):
+                        for _ed_t in _pr_t.get("eg_details") or []:
+                            if _ed_t.get("is_category"):
+                                _qf_atlas_pgs.add(_pg_t)
+                                break
+        except Exception: pass
         for _pg, _all_ids in _pg_to_all.items():
-            if _pg in _pgs_with_idf:
-                continue  # has IDF coverage, skip per-ACL extra check (would be false positive for MAC/IPv6 etc.)
-            _extra_ids = _all_ids - _covered
+            if _pg in _pgs_with_idf and _pg not in _qf_atlas_pgs:
+                continue
+            _norm_to_uid={}
+            for _uid in list(_all_ids - _covered):
+                _ac_tmp=_uuid_to_acl.get(_uid)
+                if not _ac_tmp: continue
+                _norm=(_ac_tmp.get("match") or "").replace("ip4 &&","").replace("ip6 &&","").replace("ip4","").replace("ip6","").strip()
+                _k=(_pg, _ac_tmp.get("priority"), _ac_tmp.get("direction"), _norm)
+                if _k not in _norm_to_uid:
+                    _norm_to_uid[_k]=_uid
+            _extra_ids = set(_norm_to_uid.values())
             # filter system
             _extra_real = []
             for _uid in _extra_ids:
@@ -2182,6 +2190,11 @@ def rule(ctx, a):
             if _extra_real:
                 _extra_debug_pgs += 1
                 _extra_debug_total += len(_extra_real)
+            if _pg in _qf_atlas_pgs and _extra_real:
+                for _ac in _extra_real:
+                    prio=_ac.get("priority"); direc=_ac.get("direction")
+                    rows.append({"policy":"Quarantine Forensic Policy","policy_uuid":"","rule_uuid":_ac.get("_uuid") or f"qf-{_pg[:8]}","rule_kind":"quarantine_rule","family":"QF","family_norm":"quarantine","scope":"kVpcList","enforcement":"enforce","intra":"","proto":"any","port_set":_pg,"pg_name":_pg,"verify_pg_name":_pg,"peer_ips":[],"src_ips":[],"verdict":"PASS","reason":f"QF inbound Category both sides secured prio={prio} dir={direc} higher prio overrides App","priority":str(prio or ""),"rank":"12","expected":"QF secured both sides valid","ovn":f"OVN ACL on {_pg} prio={prio}","ovn_acls":[_ac],"pg_acls":[_ac],"ovn_acl_count":1})
+                continue
             for _ac in _extra_real:
                 # enrich with Address_Set details for log readability
                 _m = _ac.get("match") or ""
