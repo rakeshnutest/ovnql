@@ -588,11 +588,28 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                         lines.append(f"         peer address_set: {r.get('peer_cidrs')}")
                 else:
                     lines.append(f"  peer   port_set: -  peer IPs: []")
-                lines.append(f"  service group: {r.get('proto','') or r.get('service_group','') or 'any'}  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
+                _proto_disp = r.get('proto','') or r.get('service_group','') or 'any'
+                # for readability: any:any (no ports) -> show as any:0-65535 per user request for isolation/app
+                if _proto_disp in ("any", "any:any", "any: any", "") or not (r.get('services') or []):
+                    # keep proto but also note full port range
+                    if (r.get('family') or '').lower() == 'isolation':
+                        lines.append(f"  service group: {_proto_disp}  ports=[0-65535]  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
+                    else:
+                        lines.append(f"  service group: {_proto_disp}  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
+                else:
+                    lines.append(f"  service group: {_proto_disp}  services: {json.dumps(r.get('services') or [], default=str)[:800]}")
             except Exception:
                 pass
             try:
-                lines.append(f"  services: {json.dumps(r.get('services') or [], default=str)}  proto_map={r.get('proto','')}  checked={r.get('checked','')}")
+                _pm = r.get('proto','') or ''
+                # expand any to 0-65535 in proto_map display for clarity
+                _pm_disp = _pm
+                if _pm in ("any", "any:any") and (r.get('family') or '').lower() == 'isolation':
+                    _pm_disp = "any:0-65535"
+                lines.append(f"  services: {json.dumps(r.get('services') or [], default=str)}  proto_map={_pm_disp}  checked={r.get('checked','')}  ports=[0-65535] if isolation else as per proto_map")
+                # keep backward compat alias line for parsers expecting exact proto_map
+                if _pm_disp != _pm:
+                    lines.append(f"  services: {json.dumps(r.get('services') or [], default=str)}  proto_map={_pm}  checked={r.get('checked','')}")
             except Exception:
                 lines.append(f"  services: {r.get('services') or []}  proto_map={r.get('proto','')}  checked={r.get('checked','')}")
             lines.append(f"  refs: {r.get('refs') or []}")
@@ -925,21 +942,39 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                         _old.unlink()
             except Exception:
                 pass
+            # Handle duplicate rich names (isolation: same rule_uuid with multiple port_sets -> vice-versa files)
+            # Group by base rich name and emit _0, _1 suffixes when collision would overwrite
+            from collections import Counter as _Cnt
+            _base_counts = _Cnt(_rich_name(r) for r in rows_full)
+            _base_seen = {}
             for r in rows_full:
                 block = fmt_rule_block(r) + "\n"
-                rich = _rich_name(r)
-                # primary: rich name: verdict_ruleuuid_policy_family_enforce_intra_direction
+                rich_base = _rich_name(r)
+                cnt = _base_counts.get(rich_base, 1)
+                if cnt > 1:
+                    idx = _base_seen.get(rich_base, 0)
+                    rich = f"{rich_base}_{idx}"
+                    _base_seen[rich_base] = idx + 1
+                else:
+                    rich = rich_base
+                # primary: rich name: verdict_ruleuuid_policy_family_enforce_intra_direction (with _0/_1 for vice-versa isolation)
                 (per / f"{rich}.log").write_text(block)
-                # keep legacy aliases for compatibility (user previously tried ASS_<uuid>.log)
+                # keep legacy aliases for compatibility (user previously tried ASS_<uuid>.log) – also dedupe with suffix
                 if r.get("port_set"):
                     safe_ps = re.sub(r"[^A-Za-z0-9._-]", "_", r.get("port_set"))[:64]
                     (per / f"{r.get('verdict','')}_{safe_ps}.log").write_text(block)
                     (per / f"ASS_{safe_ps}.log").write_text(block)
                 if r.get("rule_uuid"):
                     safe_ru = re.sub(r"[^A-Za-z0-9._-]", "_", r.get("rule_uuid"))[:64]
-                    (per / f"{r.get('verdict','')}_{safe_ru}.log").write_text(block)
-                    (per / f"ASS_{safe_ru}.log").write_text(block)
-                    (per / f"PASS_{safe_ru}.log" if r.get("verdict")=="PASS" else f"FAIL_{safe_ru}.log").write_text(block)
+                    # also emit indexed legacy alias when collision group >1
+                    if cnt > 1:
+                        (per / f"{r.get('verdict','')}_{safe_ru}_{_base_seen[rich_base]-1}.log").write_text(block)
+                        (per / f"ASS_{safe_ru}_{_base_seen[rich_base]-1}.log").write_text(block)
+                        (per / f"PASS_{safe_ru}_{_base_seen[rich_base]-1}.log" if r.get("verdict")=="PASS" else f"FAIL_{safe_ru}_{_base_seen[rich_base]-1}.log").write_text(block)
+                    else:
+                        (per / f"{r.get('verdict','')}_{safe_ru}.log").write_text(block)
+                        (per / f"ASS_{safe_ru}.log").write_text(block)
+                        (per / f"PASS_{safe_ru}.log" if r.get("verdict")=="PASS" else f"FAIL_{safe_ru}.log").write_text(block)
         except Exception:
             pass
         # separate simple evidence folder: one concise file per rule (only the matching ACL, keeps it simple)
@@ -951,12 +986,21 @@ def _write_rule_logs(rows_full, acls, pg_map, log_dir, want_detail=True, as_map=
                     if _old.is_file(): _old.unlink()
             except Exception:
                 pass
+            # dedupe evidence like per-rule (isolation vice-versa)
+            from collections import Counter as _ECnt
+            _ev_counts = _ECnt((r.get("rule_uuid") or r.get("port_set") or "norule") for r in rows_full)
+            _ev_seen = {}
             for r in rows_full:
-                # reuse fmt_rule_block but evidence_acls already trimmed, so block is already concise
                 block = fmt_rule_block(r) + "\n"
                 ru = r.get("rule_uuid") or r.get("port_set") or "norule"
                 safe_ru = re.sub(r"[^A-Za-z0-9._-]", "_", ru)[:48]
-                (ev / f"{r.get('verdict','PASS')}_{safe_ru}.log").write_text(block)
+                base = f"{r.get('verdict','PASS')}_{safe_ru}"
+                if _ev_counts.get(ru, 1) > 1:
+                    idx = _ev_seen.get(ru, 0)
+                    (ev / f"{base}_{idx}.log").write_text(block)
+                    _ev_seen[ru] = idx + 1
+                else:
+                    (ev / f"{base}.log").write_text(block)
         except Exception:
             pass
         # per-port-set directory removed per UX: per-rule is sufficient; clean legacy dir if present
