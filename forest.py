@@ -134,6 +134,8 @@ FOREST = {
         "rule": Leaf("rule:rule", "verify OVN ACLs match policy intent (IDF-first derive → OVN presence + Cadmus) – per-rule PASS/FAIL with priority/extra/system handling; try --fail --detail", "nb"),
         "rules": Leaf("rule:rule", "alias of verify rule", "nb"),
         "nf": Leaf("nf:verify", "verify NF chains: IDF service_chain/network_function -> OVN Network_Function/Group + steering ACLs; IDF 0 -> 0 steering PASS (8 infra idle ok)", "nb"),
+        "host": Leaf("hierarchy:hierarchy", "experimental: PC → policy → router(lrp) → switch(lsp) → host(SB chassis) → VM → port hierarchy; host from SB Port_Binding.chassis, with ACL/VM counts per host", "nb sb"),
+        "hierarchy": Leaf("hierarchy:hierarchy", "experimental: full hierarchy PC→policy→router→switch→host→VM→port (SB host)", "nb sb"),
         "fns": {
             "flow": Leaf("fns_flow:fns_flow", "verify FNS – discovered Cadmus vs ACL allow/drop; deduped on (src_ip,dst_ip,proto,dport,rule), duplicate-IP via LSP label, --fail for MISMATCH only; default last 1h, window -24h/-2m, --limit OOM cap", "nb"),
         },
