@@ -323,6 +323,13 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         acl = acl_by_uuid.get(aid)
                         if not acl:
                             continue
+                        # fix: flex vs ss together was mixing src and dst PGs for same direction
+                        # from-lport ACLs only matter on src's PGs, to-lport only on dst's PGs
+                        dirc = acl.get('direction')
+                        if dirc == 'from-lport' and pg not in pgsA:
+                            continue
+                        if dirc == 'to-lport' and pg not in pgsB:
+                            continue
                         m = acl.get('match') or ''
                         is_v4 = 'ip4' in m
                         is_v6 = 'ip6' in m
