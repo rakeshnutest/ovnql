@@ -2364,6 +2364,7 @@ def rule(ctx, a):
         "scope": "VARCHAR",
         "enforcement": "VARCHAR",
         "intra": "VARCHAR",
+        "intra_trace": "VARCHAR",
         "proto": "VARCHAR",
         "port_set": "VARCHAR",
         "verdict": "VARCHAR",
