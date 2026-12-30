@@ -2202,7 +2202,7 @@ def rule(ctx, a):
             if _pg in _qf_atlas_pgs and _extra_real:
                 for _ac in _extra_real:
                     prio=_ac.get("priority"); direc=_ac.get("direction")
-                    rows.append({"policy":"Quarantine Forensic Policy","policy_uuid":"","rule_uuid":_ac.get("_uuid") or f"qf-{_pg[:8]}","rule_kind":"quarantine_rule","family":"QF","family_norm":"quarantine","scope":"kVpcList","enforcement":"enforce","intra":"","proto":"any","port_set":_pg,"pg_name":_pg,"verify_pg_name":_pg,"peer_ips":[],"src_ips":[],"verdict":"PASS","reason":f"QF inbound Category both sides secured prio={prio} dir={direc} higher prio overrides App","priority":str(prio or ""),"rank":"12","expected":"QF secured both sides valid","ovn":f"OVN ACL on {_pg} prio={prio}","ovn_acls":[_ac],"pg_acls":[_ac],"ovn_acl_count":1})
+                    rows.append({"policy":"Quarantine Forensic Policy","policy_uuid":"","rule_uuid":_ac.get("_uuid") or f"qf-{_pg[:8]}","rule_kind":"quarantine_rule","family":"QF","family_norm":"quarantine","scope":"kVpcList","enforcement":"enforce","intra":"","intra_trace":"","proto":"any","port_set":_pg,"pg_name":_pg,"verify_pg_name":_pg,"peer_ips":[],"src_ips":[],"verdict":"PASS","reason":f"QF inbound Category both sides secured prio={prio} dir={direc} higher prio overrides App","priority":str(prio or ""),"rank":"12","expected":"QF secured both sides valid","ovn":f"OVN ACL on {_pg} prio={prio}","ovn_acls":[_ac],"pg_acls":[_ac],"ovn_acl_count":1})
                 continue
             for _ac in _extra_real:
                 # enrich with Address_Set details for log readability
@@ -2227,6 +2227,7 @@ def rule(ctx, a):
                     "scope": "kUnknown",
                     "enforcement": "enforce",
                     "intra": "",
+                    "intra_trace": "",
                     "proto": "any",
                     "port_set": _pg,
                     "pg_name": _pg,
