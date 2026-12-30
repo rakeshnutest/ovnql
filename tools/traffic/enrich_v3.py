@@ -294,7 +294,7 @@ if out is None:
     out = Path("traffic.enriched.csv")
 out.parent.mkdir(parents=True, exist_ok=True)
 
-cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","multi_card","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
+cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","label","multi_card","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
 all_rows = []
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
@@ -538,14 +538,15 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
-                        label_val = prio_code(top_acl.get('priority'))  # winner's code
-                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
+                        label_val = chain_shorts[0] if chain_shorts else ""  # winner's policy label (e.g. ss_global)
+                        multi_card_val = " > ".join(prio_chain)  # full prio chain ss_inter_e > isol_e > app_intra_e
+                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, multi_card_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
                         total += 1
                 # simple reasons for the synthetic none rows
                 simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
-                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', 'ip', sip, dip, 'default__deny', simple_none, 'P3', '', 0])
-                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', 'ip', dip, sip, 'default__deny', simple_none_rev, 'P3', '', 0])
+                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '', 'ip', sip, dip, 'default__deny', simple_none, 'P3', '', 0])
+                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '', 'ip', dip, sip, 'default__deny', simple_none_rev, 'P3', '', 0])
     # sort: NF first (P0), then priority descending, then key — user asked NF first + sort by priority
     all_rows.sort(key=lambda r: (0 if r[-1]==1 else 1, -int(r[7]) if str(r[7]).lstrip('-').isdigit() else 9999, r[0]))
     for row in all_rows:
