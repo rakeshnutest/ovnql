@@ -248,7 +248,7 @@ out.parent.mkdir(parents=True, exist_ok=True)
 
 cols = ["key","family","src","dst","slice","direction","acl_uuid","priority","action","label",
         "rule_description","match","dest_port","proto","src_ip","dst_ip","vm_src_ips","vm_dst_ips",
-        "scenario_label","allow_deny_reason","nf_reason","reason","connected","both_secured",
+        "scenario_label","allow_deny_reason","nf_reason","simple_reason","reason","connected","both_secured",
         "p_level","policies_involved","overriding_chain"]
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
@@ -414,6 +414,40 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                             nf_reason = f"NF steering via network_function_group {nf_val} — packet redirected to service chain before ACL verdict; P0 proves NF bypass vs fallback."
                         else:
                             nf_reason = f"Native allow/deny (no NF) — App says talk on port {port_g}, Quarantine/Isol says do not talk; higher prio decides (see overriding story)."
+                        # ----- simple human-readable reason (what user asked) -----
+                        # build policy names for top/second for simple sentence
+                        def _policy_name_for_pg(pg_name):
+                            s = pg_to_pols_long.get(pg_name)
+                            if s:
+                                return next(iter(s))[0]
+                            return pg_name
+                        top_policy_name = _policy_name_for_pg(top_pg)
+                        top_prio = top_acl.get('priority')
+                        top_act_simple = 'ALLOW' if 'allow' in (top_acl.get('action') or '') else 'DENY'
+                        second_policy_name = _policy_name_for_pg(second_pg) if second_pg else ''
+                        second_prio = second_acl.get('priority') if second_acl else None
+                        second_act_simple = ('ALLOW' if 'allow' in (second_acl.get('action') or '') else 'DENY') if second_acl else ''
+                        port_str = str(port_g) if port_g != 'any' else 'any port'
+                        proto_str = proto_g.upper() if proto_g else 'IP'
+                        # base sentence: traffic sent from IP to IP
+                        if len(sorted_lst) == 1:
+                            simple_reason = (f"Traffic sent from {sip} (VM {a_lsp_name}) to {dip} (VM {b_lsp_name}) on {proto_str} port {port_str} "
+                                           f"matches only one rule: priority {prio} policy '{_policy_name_for_pg(pg)}' ({'/'.join(sorted(shorts)) if shorts else pg[:16]}) action {act}. "
+                                           f"No higher priority rule overrides it. Final result is {top_act_simple}.")
+                        else:
+                            if acl == top_acl:
+                                simple_reason = (f"Traffic sent from {sip} (VM {a_lsp_name}) to {dip} (VM {b_lsp_name}) on {proto_str} port {port_str} "
+                                               f"was evaluated against {len(chain_shorts)} matching policies in priority order: {overriding_chain}. "
+                                               f"Highest priority {top_prio} policy '{top_policy_name}' ({'/'.join(sorted(pg_to_pols_short.get(top_pg,set()))) or top_pg[:16]}) action {top_act_simple} "
+                                               f"overrides lower priority {second_prio} policy '{second_policy_name}' ({'/'.join(sorted(pg_to_pols_short.get(second_pg,set()))) or second_pg[:16]}) action {second_act_simple}. "
+                                               f"Final result is {top_act_simple}. Without the overriding rule at priority {top_prio}, the result would have been {second_act_simple} from priority {second_prio}.")
+                            else:
+                                # shadowed row: explain it loses
+                                simple_reason = (f"Traffic sent from {sip} (VM {a_lsp_name}) to {dip} (VM {b_lsp_name}) on {proto_str} port {port_str} "
+                                               f"also matches priority {prio} policy '{_policy_name_for_pg(pg)}' ({'/'.join(sorted(shorts)) if shorts else pg[:16]}) action {act}, "
+                                               f"but it is overridden by higher priority {top_prio} policy '{top_policy_name}' action {top_act_simple}. "
+                                               f"So this lower rule does NOT decide — final remains {top_act_simple} from the higher priority. "
+                                               f"Without priority {top_prio}, this rule at {prio} would have decided {('ALLOW' if 'allow' in (act or '') else 'DENY')}.")
                         reason = place_expl + conn_expl + slice_expl + override_story
                         reason += f" Family {family} separate key (ip4 10.35.136.x via AS vs ip6 fe80:: via AS, never merged). Direction {dirn} is {'sender HV from-lport' if 'from' in (dirn or '') else 'receiver HV to-lport' if 'to' in (dirn or '') else dirn} — 2-place check requires both HVs pass."
                         reason = reason.replace('\n', ' ').strip()
@@ -423,9 +457,12 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
-                        w.writerow([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, aid[:8] if isinstance(aid, str) else str(aid)[:8], prio, act, label_orig, rule_desc, m[:500], dest_port, proto_g, sip, dip, vm_src_ips, vm_dst_ips, scenario_label, allow_deny_reason, nf_reason, reason, connected, both_secured, p_level, policies_involved, overriding_chain])
+                        w.writerow([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, aid[:8] if isinstance(aid, str) else str(aid)[:8], prio, act, label_orig, rule_desc, m[:500], dest_port, proto_g, sip, dip, vm_src_ips, vm_dst_ips, scenario_label, allow_deny_reason, nf_reason, simple_reason, reason, connected, both_secured, p_level, policies_involved, overriding_chain])
                         total += 1
-                w.writerow([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop prio 0 + explicit drop 1045/1001 if no higher allow', '', '', 'ip', sip, dip, vm_src_ips, vm_dst_ips, 'default__deny', 'DENY default drop', 'native default deny', f"Fallback not-connected: both_secured={both_secured} connected={connected} — no allow matched this {family} slice; packet hits any/none (1 && outport==@PG) then NB_Global default drop prio 0 + explicit drop 1045/1001. 2-place fails closed (deny by default). Must test to prove deny-closed.", connected, both_secured, 'P3', '', ''])
-                w.writerow([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop mirrored reverse', '', '', 'ip', dip, sip, vm_dst_ips, vm_src_ips, 'default__deny', 'DENY default drop', 'native default deny', f"Reverse {b_lsp_name}->{a_lsp_name} {family} none slice — same key {{A,B,{family}}} mirrored; tests bidirectional symmetry.", connected, both_secured, 'P3', '', ''])
+                # simple reasons for the synthetic none rows
+                simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
+                simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
+                w.writerow([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop prio 0 + explicit drop 1045/1001 if no higher allow', '', '', 'ip', sip, dip, vm_src_ips, vm_dst_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none, f"Fallback not-connected: both_secured={both_secured} connected={connected} — no allow matched this {family} slice; packet hits any/none (1 && outport==@PG) then NB_Global default drop prio 0 + explicit drop 1045/1001. 2-place fails closed (deny by default). Must test to prove deny-closed.", connected, both_secured, 'P3', '', ''])
+                w.writerow([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop mirrored reverse', '', '', 'ip', dip, sip, vm_dst_ips, vm_src_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none_rev, f"Reverse {b_lsp_name}->{a_lsp_name} {family} none slice — same key {{A,B,{family}}} mirrored; tests bidirectional symmetry.", connected, both_secured, 'P3', '', ''])
     print(f"wrote {out} total rows {total}", file=sys.stderr)
 
