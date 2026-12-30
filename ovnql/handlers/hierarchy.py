@@ -547,29 +547,10 @@ def rulecount(ctx,a):
     n_mac=len(sb.get('MAC_Binding') or [])
     n_ha=len(nb.get('HA_Chassis_Group') or [])
     n_as=len(nb.get('Address_Set') or [])
-    # build text with 2× overall headers + per-level breakdown
+    # show rulecount is display-only (counts, no verify) — no per-router/per-switch dump
     lines=[]
     lines.append(f"Overall before PC — Policy {n_policies} | overall ACLs {n_acls} (PGs {n_pgs} rules {n_rules} AS {n_as}) | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} (vif {sum(v['vif'] for v in sw_l2.values())}/router {sum(v['router'] for v in sw_l2.values())}/localnet {sum(v['localnet'] for v in sw_l2.values())} DNS {n_dns} FDB {n_fdb} MAC {n_mac}) | overall L3 Router {n_routers} (lrp {sum(v['lrp'] for v in lr_l3.values())} PBR {n_pbr} static {n_static} NAT {n_nat_nb} LB {n_lb_nb} HA {n_ha}) | Hosts {n_hosts} VMs {n_vms} Ports {n_ports}")
     lines.append(f"PC {pc_vip} ({pc_ip})  overall ACLs {n_acls} | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} | overall L3 Router {n_routers} NAT {n_nat_nb} LB {n_lb_nb} rules {n_rules}  [2nd time at PC level — same overall totals]  policies {n_policies} AS {n_as} DNS {n_dns} HA {n_ha} hosts {n_hosts} VMs {n_vms} ports {n_ports}")
-    lines.append("  counting: distinct union per level — port ACLs → VM → host → switch → router → policy (no double-count); PBR at router/switch, ACL at switch+VM/port; host routes via switch→router")
-    lines.append("")
-    lines.append("rulecount — per-level distinct-union counts (ovnql show rulecount / verify hierarchy):")
-    lines.append(f"  PC {pc_vip}  policies {n_policies} routers {n_routers} switches {n_switches} hosts {n_hosts} VMs {n_vms} ports {n_ports} PGs {n_pgs} ACLs {n_acls} rules {n_rules}")
-    # per-router
-    for rname in sorted(set(r['router'] for r in rows)):
-        rrs=[x for x in rows if x['router']==rname]
-        l3=lr_l3.get(rname,{})
-        racls=len(set(aid for x in rrs for aid in (pg_acls.get(x['pg']) or []))) if rrs else 0
-        rhosts=len(set(x['host'] for x in rrs if x['host']))
-        rswitches=len(set(x['switch'] for x in rrs))
-        rvms=len(set(x['vm'] for x in rrs if x['vm']))
-        lines.append(f"    router {rname}  PGs {len(set(x['pg'] for x in rrs))} ACLs {racls} switches {rswitches} hosts {rhosts} VMs {rvms} rules {len(rrs)}  lrp {l3.get('lrp',0)} PBR {l3.get('pbr',0)} static {l3.get('static',0)} NAT {l3.get('nat',0)} LB {l3.get('lb',0)}")
-    # per-switch top 8
-    for sw in sorted(set(r['switch'] for r in rows))[:12]:
-        swrs=[x for x in rows if x['switch']==sw]
-        l2=sw_l2.get(sw,{}); extra=sw_extra.get(sw,{})
-        sw_acls=len(set(aid for x in swrs for aid in (pg_acls.get(x['pg']) or []))) if swrs else 0
-        lines.append(f"    switch {sw[:48]}  ACL {sw_acls} L2 vif {l2.get('vif',0)}/router {l2.get('router',0)}/localnet {l2.get('localnet',0)} total {l2.get('total',0)} FDB {fdb_by_ls.get(sw,0)} DNS {extra.get('dns',0)} LB {extra.get('lb',0)} hosts {len(switch_to_hostnames.get(sw,set()) or switch_to_hosts.get(sw,set()))} rules {len(swrs)}")
     # log
     log_dir=getattr(a,'log_dir',None) or os.environ.get('OVNQL_RULE_LOG_DIR') or '/tmp/rule_match_logs'
     try:
@@ -579,14 +560,7 @@ def rulecount(ctx,a):
             pp.joinpath('rulecount.log').write_text("\n".join(lines))
     except: pass
     cols={'level':'VARCHAR','name':'VARCHAR','count':'INTEGER','detail':'VARCHAR'}
-    qrows=[]
-    qrows.append({'level':'PC','name':pc_vip,'count':n_rules,'detail':f'policies {n_policies} routers {n_routers} switches {n_switches} hosts {n_hosts} VMs {n_vms} ports {n_ports} PGs {n_pgs} ACLs {n_acls}'})
-    for rname in sorted(set(r['router'] for r in rows)):
-        rrs=[x for x in rows if x['router']==rname]
-        qrows.append({'level':'router','name':rname,'count':len(rrs),'detail':f"PGs {len(set(x['pg'] for x in rrs))} ACLs {len(set(aid for x in rrs for aid in (pg_acls.get(x['pg']) or [])))} switches {len(set(x['switch'] for x in rrs))}"})
-    for sw in sorted(set(r['switch'] for r in rows)):
-        swrs=[x for x in rows if x['switch']==sw]
-        qrows.append({'level':'switch','name':sw,'count':len(swrs),'detail':f"L2 {sw_l2.get(sw,{}).get('total',0)} FDB {fdb_by_ls.get(sw,0)}"})
+    qrows=[{'level':'PC','name':pc_vip,'count':n_rules,'detail':f'policies {n_policies} routers {n_routers} switches {n_switches} hosts {n_hosts} VMs {n_vms} ports {n_ports} PGs {n_pgs} ACLs {n_acls}'}]
     _text_str="\n".join(lines)
     def _text(rows, full=False): return _text_str
     q=rows_query(cols, qrows, text=_text, empty='no rulecount')
