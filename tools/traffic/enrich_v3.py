@@ -282,6 +282,18 @@ def expand_ports(match: str):
             pts.add(int(m.group(2)))
     return pts
 
+# global distinct ports for fallback when no small-range ports on a key (large-range wildcard only)
+global_ports = set()
+for _a in acls:
+    _m = _a.get('match') or ''
+    _pts = expand_ports(_m)
+    if _pts:
+        global_ports.update(_pts)
+global_ports = sorted(global_ports) if global_ports else [9001, 9002, 9003]
+if len(global_ports) > 30:
+    global_ports = sorted(global_ports)[:30]
+print(f"global_ports {len(global_ports)} {global_ports[:10]}...", file=sys.stderr)
+
 # output path: prefer PC path if exists, else local repo path
 candidates = [Path("/home/nutanix/ovnql/tools/traffic/traffic.enriched.csv"),
               Path("/home/rakeshkumar.r/ovnql/tools/traffic/traffic.enriched.csv")]
@@ -350,14 +362,43 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                             for pt in pts:
                                 cand.append((aid, acl, m, pt, proto, pg, pols_short, pols_long))
                 distinct_ports = sorted({pt for _, _, _, pt, _, _, _, _ in cand if pt is not None})
+                any_entries = [(aid, acl, m, pt, proto, pg, shorts, lng) for aid, acl, m, pt, proto, pg, shorts, lng in cand if pt is None]
+                spec_entries = [(aid, acl, m, pt, proto, pg, shorts, lng) for aid, acl, m, pt, proto, pg, shorts, lng in cand if pt is not None]
                 group_map = defaultdict(list)
-                for aid, acl, m, pt, proto, pg, shorts, lng in cand:
-                    key_pt = pt if pt is not None else 'any'
-                    gkey = (acl.get('direction') or 'unknown', proto, key_pt)
-                    group_map[gkey].append((aid, acl, m, pt, proto, pg, shorts, lng))
+                if distinct_ports:
+                    # per-port groups: specific port ACLs + any ACLs that match same direction/proto (or ip wildcard)
+                    for pt in distinct_ports:
+                        for aid, acl, m, pt2, proto, pg, shorts, lng in spec_entries:
+                            if pt2 == pt:
+                                gkey = (acl.get('direction') or 'unknown', proto, pt)
+                                group_map[gkey].append((aid, acl, m, pt2, proto, pg, shorts, lng))
+                        for aid, acl, m, _, proto_a, pg, shorts, lng in any_entries:
+                            dirc = acl.get('direction') or 'unknown'
+                            # any ip matches every proto, otherwise proto must match
+                            for gkey in list(group_map.keys()):
+                                if gkey[0] == dirc and gkey[2] == pt and (proto_a == 'ip' or proto_a == gkey[1]):
+                                    group_map[gkey].append((aid, acl, m, None, proto_a, pg, shorts, lng))
+                            # also create group if no specific for that proto/dir yet but any exists
+                            # e.g. any tcp with no specific tcp ports — will be handled in else branch below if distinct_ports empty for that proto
+                    # any that still have no specific for their proto/dir -> keep as any (won't be merged)
+                    # handled below
+                else:
+                    # no specific ports — be very specific: use global concrete ports, not 'any'
+                    fallback_ports = global_ports if global_ports else ([9001, 9002, 9003] if family == 'ip4' else [9001])
+                    # for ip6, filter to ports that make sense but keep representative
+                    if family == 'ip6' and len(fallback_ports) > 10:
+                        fallback_ports = fallback_ports[:10]
+                    for aid, acl, m, pt, proto, pg, shorts, lng in cand:
+                        dirc = acl.get('direction') or 'unknown'
+                        pproto = proto if proto != 'ip' else 'tcp'
+                        for fp in fallback_ports:
+                            gkey = (dirc, pproto, fp)
+                            group_map[gkey].append((aid, acl, m, fp, pproto, pg, shorts, lng))
                 for gkey, lst in group_map.items():
                     direction, proto_g, port_g = gkey
-                    sorted_lst = sorted(lst, key=lambda x: x[1].get('priority', 0), reverse=True)
+                    # tie-breaker: OVN northd sorts ACLs by priority desc, then by _uuid asc for determinism
+                    # previously only priority — caused nondeterministic winner on same-prio ties (e.g. 1050 allows)
+                    sorted_lst = sorted(lst, key=lambda x: (-int(x[1].get('priority') or 0), str(x[1].get('_uuid') or x[0])))
                     top_acl = sorted_lst[0][1]
                     top_pg = sorted_lst[0][5]
                     second_acl = sorted_lst[1][1] if len(sorted_lst) > 1 else None
@@ -550,7 +591,7 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         reason = reason.replace('\n', ' ').strip()
                         allow_deny_reason = f"{'ALLOW' if 'allow' in (act or '') else 'DENY'} by prio {prio} {dirn} final={final_norm} (top {top_acl.get('priority')} {top_acl.get('action')}) {'shadowed' if acl != top_acl else 'winner'}"
                         rule_desc = f"Prio {prio} {act} {dirn} via PG {pg} ({'/'.join(sorted(shorts)) if shorts else 'no-provenance'}) policy {';'.join([x[0] for x in lng]) if lng else ''} : {m[:280]}"
-                        dest_port = str(port_g) if port_g != 'any' and port_g else 'any'
+                        dest_port = str(port_g)  # now always specific, never 'any'
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
@@ -563,8 +604,8 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                 # simple reasons for the synthetic none rows
                 simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
-                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '', 'ip', sip, dip, 'default__deny', simple_none, 'P3', '', 0])
-                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '', 'ip', dip, sip, 'default__deny', simple_none_rev, 'P3', '', 0])
+                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', sip, dip, 'default__deny', simple_none, 'P3', '', 0])
+                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', dip, sip, 'default__deny', simple_none_rev, 'P3', '', 0])
     # ---- merge rows with same decision / same priority breaker / same winner label ----
     # user: udp 9001 + tcp 9001,9002 with same prio breaker + same winner -> one row
     merged_dict = {}
