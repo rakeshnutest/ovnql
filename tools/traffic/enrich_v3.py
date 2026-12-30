@@ -58,20 +58,45 @@ ass = data[('ovn_nb', 'Address_Set')]
 
 # IDF provenance for PG->policy short name (best effort)
 prov = {}
+idf = {}
+_has_enforce_policy = True
+_has_monitor_policy = False
 try:
     try:
         from ovnql.idf import IdfSource  # packaged
-        from ovnql.verify_portsets import collect_all_port_sets
+        from ovnql.verify_portsets import collect_all_port_sets, POLICY_MODE_NAME
     except Exception:
         from idf import IdfSource  # flat
-        from verify_portsets import collect_all_port_sets
+        from verify_portsets import collect_all_port_sets, POLICY_MODE_NAME
     idf = IdfSource().load()
     res = collect_all_port_sets(idf)
     prov = res.get('provenance_map') or {}
+    # IDF mode-aware: determine which enforcement bands are actually present
+    # mode 0=kSave 1=kMonitor 2=kApply(enforce) 3=kSave
+    try:
+        _mode_counts = {}
+        for _row in (idf.get("_raw") or {}).get("network_security_policy") or []:
+            _m = _row.get("mode")
+            _mode_name = POLICY_MODE_NAME.get(int(str(_m).strip()) if str(_m).strip().isdigit() else -1, str(_m))
+            _mode_counts[_mode_name] = _mode_counts.get(_mode_name, 0) + 1
+        _has_enforce_policy = _mode_counts.get("kApply", 0) > 0
+        _has_monitor_policy = _mode_counts.get("kMonitor", 0) > 0
+        print(f"IDF mode counts {_mode_counts} enforce={_has_enforce_policy} monitor={_has_monitor_policy}", file=sys.stderr)
+        # safety: if no policies at all, keep both (demo mode)
+        if not _mode_counts:
+            _has_enforce_policy = True
+            _has_monitor_policy = True
+    except Exception as _e:
+        print(f"IDF mode detection fail {_e}", file=sys.stderr)
+        _has_enforce_policy = True
+        _has_monitor_policy = False
     print(f"IDF provenance PGs {len(prov)}", file=sys.stderr)
 except Exception as e:
     print(f"IDF load fail {e} — continuing without policy names", file=sys.stderr)
     prov = {}
+    idf = {}
+    _has_enforce_policy = True
+    _has_monitor_policy = False
 
 
 pg_map = {}
@@ -323,8 +348,14 @@ def expand_ports(match: str):
     return pts
 
 # global distinct ports for fallback when no small-range ports on a key (large-range wildcard only)
+# mode-aware: only ports from allowed enforcement bands
 global_ports = set()
 for _a in acls:
+    _pr = _a.get('priority')
+    if _pr in (1000, 1001, 1004, 1005) and not _has_monitor_policy:
+        continue
+    if _pr in (1097, 1095, 1092, 1090, 1080, 1077, 1075, 1074, 1073, 1071, 1055, 1052, 1050, 1047, 1045) and not _has_enforce_policy:
+        continue
     _m = _a.get('match') or ''
     _pts = expand_ports(_m)
     if _pts:
@@ -391,7 +422,13 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                             continue
                         # PC is in app mode (qs,qf,ss,iso,app) — flex is mutually exclusive, drop it
                         pr = acl.get('priority')
+                        # PC is in app mode — flex mutually exclusive
                         if pr in (1065, 1064, 1060):
+                            continue
+                        # IDF mode-aware: skip monitor prios when no monitor policy, skip enforce when no enforce
+                        if pr in (1000, 1001, 1004, 1005) and not _has_monitor_policy:
+                            continue
+                        if pr in (1097, 1095, 1092, 1090, 1080, 1077, 1075, 1074, 1073, 1071, 1055, 1052, 1050, 1047, 1045) and not _has_enforce_policy:
                             continue
                         m = acl.get('match') or ''
                         is_v4 = 'ip4' in m
@@ -701,8 +738,14 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         # for shortlisting: traffic_prio placeholder, will be ranked globally after sort
                         all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, multi_card_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, combo_val, action_chain_val, top_action_val, rank_val, pair_heat, '', verdict_val, '', 0 if not is_nf else 1])
                         total += 1
-                # simple reasons for the synthetic none rows
-                simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
+                # simple reasons for the synthetic none rows — mode-aware default drop
+                _drop_prios = []
+                if _has_enforce_policy:
+                    _drop_prios.append("1045")
+                if _has_monitor_policy:
+                    _drop_prios.append("1001")
+                _drop_str = "/".join(_drop_prios) if _drop_prios else "0"
+                simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop {_drop_str}). Final DENY."
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
                 all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', sip, dip, 'default__deny', simple_none, 'P3-default', '', 'only_deny', 'DENY', 'DENY', -1, pair_heat, '', 'DENY', '', 0])
                 all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', dip, sip, 'default__deny', simple_none_rev, 'P3-default', '', 'only_deny', 'DENY', 'DENY', -1, pair_heat, '', 'DENY', '', 0])
