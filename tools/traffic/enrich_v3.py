@@ -330,6 +330,10 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                             continue
                         if dirc == 'to-lport' and pg not in pgsB:
                             continue
+                        # PC is in app mode (qs,qf,ss,iso,app) — flex is mutually exclusive, drop it
+                        pr = acl.get('priority')
+                        if pr in (1065, 1064, 1060):
+                            continue
                         m = acl.get('match') or ''
                         is_v4 = 'ip4' in m
                         is_v6 = 'ip6' in m
@@ -368,8 +372,13 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                     # build prio_code chain for label (ss_iso_over_allow style) — user asked 1073>1075 etc must be visible
                     prio_chain = []
                     seen_prio = set()
+                    has_enforce = any((ac2.get('priority') or 0) >= 1045 for _, ac2, _, _, _, _, _, _ in sorted_lst)
                     for _, ac2, _, _, _, _, _, _ in sorted_lst:
-                        pc = prio_code(ac2.get('priority'))
+                        pr = ac2.get('priority') or 0
+                        # flex/ss can't be together with monitor for same verdict — drop monitor if enforce present
+                        if has_enforce and pr < 1045 and pr in (1000,1001,1004,1005):
+                            continue
+                        pc = prio_code(pr)
                         if pc not in seen_prio:
                             prio_chain.append(pc)
                             seen_prio.add(pc)
@@ -382,7 +391,7 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                     else:
                         final_norm = final_action
                     if len(prio_chain) > 1:
-                        scenario_label = "_over_".join(prio_chain[:3]) + f"__{final_norm}"
+                        scenario_label = "_over_".join(prio_chain) + f"__{final_norm}"
                     else:
                         scenario_label = f"{prio_chain[0]}__{final_norm}" if prio_chain else f"__{final_norm}"
                     # keep full policy chain for overriding_chain too + prio list
@@ -541,7 +550,7 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         reason = reason.replace('\n', ' ').strip()
                         allow_deny_reason = f"{'ALLOW' if 'allow' in (act or '') else 'DENY'} by prio {prio} {dirn} final={final_norm} (top {top_acl.get('priority')} {top_acl.get('action')}) {'shadowed' if acl != top_acl else 'winner'}"
                         rule_desc = f"Prio {prio} {act} {dirn} via PG {pg} ({'/'.join(sorted(shorts)) if shorts else 'no-provenance'}) policy {';'.join([x[0] for x in lng]) if lng else ''} : {m[:280]}"
-                        dest_port = str(port_g) if port_g != 'any' else ''
+                        dest_port = str(port_g) if port_g != 'any' and port_g else 'any'
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
