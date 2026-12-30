@@ -73,9 +73,57 @@ for pg in pgs:
 acl_by_uuid = { _parse_uuid(a['_uuid']): a for a in acls if _parse_uuid(a['_uuid']) }
 as_by_name = { a['name']: a for a in ass }
 
+RANK_TABLE = [
+    (14, "DHCP/DNS system", [31500]),
+    (13, "QS Enforce", [1097, 1095]),
+    (12, "QF intra Enforce", [1092, 1090]),
+    (11, "QF inter Enforce", [1080]),
+    (10, "SS intra Enforce", [1077]),
+    (9, "SS inter Enforce", [1075, 1074]),
+    (8, "Isolation Enforce", [1073, 1071]),
+    (7, "Flex intra Enforce", [1065]),
+    (6, "Flex inter Enforce", [1064, 1060]),
+    (5, "App intra Enforce", [1055, 1052, 1050]),
+    (4, "App inter Enforce", [1047, 1045]),
+    (3, "QF intra Monitor", [1005]),
+    (2, "QF inter Monitor", [1004]),
+    (1, "SS intra Monitor", [1001]),
+    (0, "SS inter/App Monitor", [1000]),
+]
+PRIO_TO_TIER = {}
+for _, tier_name, prios in RANK_TABLE:
+    for p in prios:
+        PRIO_TO_TIER[p] = tier_name
+def tier_of(prio): return PRIO_TO_TIER.get(int(prio), f"prio {prio}")
+# short code per priority: user asked ss_inter_e, qf_intra_e etc
+PRIO_TO_CODE = {
+    31500: "sys",
+    1097: "qs_e", 1095: "qs_e",
+    1092: "qf_intra_e", 1090: "qf_intra_e",
+    1080: "qf_inter_e",
+    1077: "ss_intra_e",
+    1075: "ss_inter_e", 1074: "ss_inter_e",
+    1073: "isol_e", 1071: "isol_e",
+    1065: "flex_intra_e",
+    1064: "flex_inter_e", 1060: "flex_inter_e",
+    1055: "app_intra_e", 1052: "app_intra_e", 1050: "app_intra_e",
+    1047: "app_inter_e", 1045: "app_inter_e",
+    1005: "qf_intra_m",
+    1004: "qf_inter_m",
+    1001: "ss_intra_m",
+    1000: "ss_inter_m",
+}
+def prio_code(prio):
+    try: return PRIO_TO_CODE.get(int(prio), f"p{int(prio)}")
+    except: return str(prio)
+
 def short_name(long_name: str) -> str:
     ln = (long_name or '').lower()
     if 'quarantine' in ln:
+        if 'strict' in ln:
+            return 'quarant_strict'
+        if 'forensic' in ln:
+            return 'quarant_forensic'
         return 'quarant'
     if 'isolation' in ln or ln.startswith('isol') or '_isol' in ln:
         if 'global_multi' in ln:
@@ -87,14 +135,14 @@ def short_name(long_name: str) -> str:
         return 'isol'
     if 'shared_service' in ln:
         if 'global' in ln:
-            return 'app_global_shared'
+            return 'ss_global'
         if 'vlan' in ln:
-            return 'app_vlan_shared'
+            return 'ss_vlan'
         if 'vpc2' in ln or 'vpc1_vpc2' in ln:
-            return 'app_vpc2_shared'
+            return 'ss_vpc2'
         if 'vpc1' in ln:
-            return 'app_vpc_shared'
-        return 'app_shared'
+            return 'ss_vpc'
+        return 'ss'
     if 'app_policy' in ln:
         if 'global' in ln:
             if 'app_policy_2' in ln:
@@ -246,10 +294,11 @@ if out is None:
     out = Path("traffic.enriched.csv")
 out.parent.mkdir(parents=True, exist_ok=True)
 
-cols = ["key","family","src","dst","slice","direction","acl_uuid","priority","action","label",
+cols = ["key","family","src","dst","slice","direction","acl_uuid","priority","priority_tier","priority_code","action","label",
         "rule_description","match","dest_port","proto","src_ip","dst_ip","vm_src_ips","vm_dst_ips",
         "scenario_label","allow_deny_reason","nf_reason","simple_reason","reason","connected","both_secured",
         "p_level","policies_involved","overriding_chain"]
+all_rows = []
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
     w.writerow(cols)
@@ -324,7 +373,7 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         scenario_label = "_overriding_".join(label_shorts) + f"__{final_norm}"
                     else:
                         scenario_label = f"{label_shorts[0]}__{final_norm}" if label_shorts else f"__{final_norm}"
-                    overriding_chain = " > ".join([f"{s}({sorted_lst[idx][1].get('priority')})" for idx, s in enumerate(chain_shorts)])
+                    overriding_chain = " > ".join([f"{s}({prio_code(sorted_lst[idx][1].get('priority'))}={sorted_lst[idx][1].get('priority')})" for idx, s in enumerate(chain_shorts)])
                     policies_involved = ";".join(sorted({",".join(sorted(s)) for _, _, _, _, _, _, s, _ in sorted_lst if s}))
                     # precompute per-pair policy sets for reason
                     a_set = set()
@@ -415,39 +464,64 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         else:
                             nf_reason = f"Native allow/deny (no NF) — App says talk on port {port_g}, Quarantine/Isol says do not talk; higher prio decides (see overriding story)."
                         # ----- simple human-readable reason (what user asked) -----
-                        # build policy names for top/second for simple sentence
                         def _policy_name_for_pg(pg_name):
                             s = pg_to_pols_long.get(pg_name)
                             if s:
                                 return next(iter(s))[0]
                             return pg_name
+                        def _tier_expl(tier):
+                            glos={
+                                "QS Enforce":"Quarantine Strict Enforce — global block-all (highest, emergency quarantine)",
+                                "QF intra Enforce":"Quarantine Forensic intra-VPC Enforce — quarantine inside same VPC",
+                                "QF inter Enforce":"Quarantine Forensic inter-VPC Enforce — quarantine across different VPCs",
+                                "SS intra Enforce":"Shared Service intra-VPC Enforce — shared service allowed inside same VPC (SS intra)",
+                                "SS inter Enforce":"Shared Service inter-VPC Enforce — shared service allowed across different VPCs (SS inter)",
+                                "Isolation Enforce":"Isolation — deny between isolated groups (blocks both VMs)",
+                                "Flex intra Enforce":"Flex intra-VPC Enforce",
+                                "Flex inter Enforce":"Flex inter-VPC Enforce",
+                                "App intra Enforce":"App intra-VPC Enforce — app policy inside same VPC",
+                                "App inter Enforce":"App inter-VPC Enforce — app policy across different VPCs",
+                                "QF intra Monitor":"QF intra Monitor — observe only",
+                                "QF inter Monitor":"QF inter Monitor — observe only",
+                                "SS intra Monitor":"SS intra Monitor — observe only",
+                                "SS inter/App Monitor":"SS inter / App Monitor — observe only",
+                            }
+                            return glos.get(tier, tier)
+                        # intra vs inter helper
+                        def _intra_inter_note(tier):
+                            if 'intra' in tier.lower(): return "intra = same VPC, inter = different VPCs (derived from src VPC == dst VPC via atlas_port virtual_network_uuid)"
+                            if 'inter' in tier.lower(): return "inter = different VPCs, intra = same VPC"
+                            return "intra=same VPC, inter=different VPCs"
                         top_policy_name = _policy_name_for_pg(top_pg)
                         top_prio = top_acl.get('priority')
                         top_act_simple = 'ALLOW' if 'allow' in (top_acl.get('action') or '') else 'DENY'
+                        top_tier = tier_of(top_prio) if top_prio is not None else "unknown"
                         second_policy_name = _policy_name_for_pg(second_pg) if second_pg else ''
                         second_prio = second_acl.get('priority') if second_acl else None
                         second_act_simple = ('ALLOW' if 'allow' in (second_acl.get('action') or '') else 'DENY') if second_acl else ''
+                        second_tier = tier_of(second_prio) if second_prio is not None else ""
                         port_str = str(port_g) if port_g != 'any' else 'any port'
                         proto_str = proto_g.upper() if proto_g else 'IP'
-                        # base sentence: traffic sent from IP to IP
                         if len(sorted_lst) == 1:
+                            prio_tier = tier_of(prio)
                             simple_reason = (f"Traffic sent from {sip} (VM {a_lsp_name}) to {dip} (VM {b_lsp_name}) on {proto_str} port {port_str} "
-                                           f"matches only one rule: priority {prio} policy '{_policy_name_for_pg(pg)}' ({'/'.join(sorted(shorts)) if shorts else pg[:16]}) action {act}. "
+                                           f"matches only one rule: priority {prio} ({prio_code(prio)} = {prio_tier}) ({_tier_expl(prio_tier)}; {_intra_inter_note(prio_tier)}) "
+                                           f"policy '{_policy_name_for_pg(pg)}' ({'/'.join(sorted(shorts)) if shorts else pg[:16]}) action {act}. "
                                            f"No higher priority rule overrides it. Final result is {top_act_simple}.")
                         else:
                             if acl == top_acl:
                                 simple_reason = (f"Traffic sent from {sip} (VM {a_lsp_name}) to {dip} (VM {b_lsp_name}) on {proto_str} port {port_str} "
                                                f"was evaluated against {len(chain_shorts)} matching policies in priority order: {overriding_chain}. "
-                                               f"Highest priority {top_prio} policy '{top_policy_name}' ({'/'.join(sorted(pg_to_pols_short.get(top_pg,set()))) or top_pg[:16]}) action {top_act_simple} "
-                                               f"overrides lower priority {second_prio} policy '{second_policy_name}' ({'/'.join(sorted(pg_to_pols_short.get(second_pg,set()))) or second_pg[:16]}) action {second_act_simple}. "
-                                               f"Final result is {top_act_simple}. Without the overriding rule at priority {top_prio}, the result would have been {second_act_simple} from priority {second_prio}.")
+                                               f"Highest priority {top_prio} ({prio_code(top_prio)} = {top_tier}) ({_tier_expl(top_tier)}) policy '{top_policy_name}' ({'/'.join(sorted(pg_to_pols_short.get(top_pg,set()))) or top_pg[:16]}) action {top_act_simple} "
+                                               f"overrides lower priority {second_prio} ({prio_code(second_prio)} = {second_tier}) ({_tier_expl(second_tier)}) policy '{second_policy_name}' ({'/'.join(sorted(pg_to_pols_short.get(second_pg,set()))) or second_pg[:16]}) action {second_act_simple}. "
+                                               f"Final result is {top_act_simple}. What is {top_prio}? {top_prio} is {prio_code(top_prio)} ({top_tier}) — {_tier_expl(top_tier)} ({_intra_inter_note(top_tier)}). "
+                                               f"Without the overriding rule at priority {top_prio} ({prio_code(top_prio)}), the result would have been {second_act_simple} from priority {second_prio} ({prio_code(second_prio)}={second_tier}).")
                             else:
-                                # shadowed row: explain it loses
                                 simple_reason = (f"Traffic sent from {sip} (VM {a_lsp_name}) to {dip} (VM {b_lsp_name}) on {proto_str} port {port_str} "
-                                               f"also matches priority {prio} policy '{_policy_name_for_pg(pg)}' ({'/'.join(sorted(shorts)) if shorts else pg[:16]}) action {act}, "
-                                               f"but it is overridden by higher priority {top_prio} policy '{top_policy_name}' action {top_act_simple}. "
+                                               f"also matches priority {prio} ({prio_code(prio)} = {tier_of(prio)}) ({_tier_expl(tier_of(prio))}) policy '{_policy_name_for_pg(pg)}' ({'/'.join(sorted(shorts)) if shorts else pg[:16]}) action {act}, "
+                                               f"but it is overridden by higher priority {top_prio} ({prio_code(top_prio)} = {top_tier}) ({_tier_expl(top_tier)}) policy '{top_policy_name}' action {top_act_simple}. "
                                                f"So this lower rule does NOT decide — final remains {top_act_simple} from the higher priority. "
-                                               f"Without priority {top_prio}, this rule at {prio} would have decided {('ALLOW' if 'allow' in (act or '') else 'DENY')}.")
+                                               f"What is {prio}? {prio} is {prio_code(prio)} ({tier_of(prio)}) ({_tier_expl(tier_of(prio))}). Without priority {top_prio} ({prio_code(top_prio)}={top_tier}), this rule at {prio} ({prio_code(prio)}={tier_of(prio)}) would have decided {('ALLOW' if 'allow' in (act or '') else 'DENY')}.")
                         reason = place_expl + conn_expl + slice_expl + override_story
                         reason += f" Family {family} separate key (ip4 10.35.136.x via AS vs ip6 fe80:: via AS, never merged). Direction {dirn} is {'sender HV from-lport' if 'from' in (dirn or '') else 'receiver HV to-lport' if 'to' in (dirn or '') else dirn} — 2-place check requires both HVs pass."
                         reason = reason.replace('\n', ' ').strip()
@@ -457,12 +531,16 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
-                        w.writerow([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, aid[:8] if isinstance(aid, str) else str(aid)[:8], prio, act, label_orig, rule_desc, m[:500], dest_port, proto_g, sip, dip, vm_src_ips, vm_dst_ips, scenario_label, allow_deny_reason, nf_reason, simple_reason, reason, connected, both_secured, p_level, policies_involved, overriding_chain])
+                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, aid[:8] if isinstance(aid, str) else str(aid)[:8], prio, tier_of(prio), prio_code(prio), act, label_orig, rule_desc, m[:500], dest_port, proto_g, sip, dip, vm_src_ips, vm_dst_ips, scenario_label, allow_deny_reason, nf_reason, simple_reason, reason, connected, both_secured, p_level, policies_involved, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
                         total += 1
                 # simple reasons for the synthetic none rows
                 simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
-                w.writerow([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop prio 0 + explicit drop 1045/1001 if no higher allow', '', '', 'ip', sip, dip, vm_src_ips, vm_dst_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none, f"Fallback not-connected: both_secured={both_secured} connected={connected} — no allow matched this {family} slice; packet hits any/none (1 && outport==@PG) then NB_Global default drop prio 0 + explicit drop 1045/1001. 2-place fails closed (deny by default). Must test to prove deny-closed.", connected, both_secured, 'P3', '', ''])
-                w.writerow([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop mirrored reverse', '', '', 'ip', dip, sip, vm_dst_ips, vm_src_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none_rev, f"Reverse {b_lsp_name}->{a_lsp_name} {family} none slice — same key {{A,B,{family}}} mirrored; tests bidirectional symmetry.", connected, both_secured, 'P3', '', ''])
-    print(f"wrote {out} total rows {total}", file=sys.stderr)
+                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', '', 0, 'default_drop', 'default_drop', 'drop', 'default', 'NB_Global default drop prio 0 + explicit drop 1045/1001 if no higher allow', '', '', 'ip', sip, dip, vm_src_ips, vm_dst_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none, f"Fallback not-connected: both_secured={both_secured} connected={connected} — no allow matched this {family} slice; packet hits any/none (1 && outport==@PG) then NB_Global default drop prio 0 + explicit drop 1045/1001. 2-place fails closed (deny by default). Must test to prove deny-closed.", connected, both_secured, 'P3', '', '', 0])
+                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', '', 0, 'default_drop', 'default_drop', 'drop', 'default', 'NB_Global default drop mirrored reverse', '', '', 'ip', dip, sip, vm_dst_ips, vm_src_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none_rev, f"Reverse {b_lsp_name}->{a_lsp_name} {family} none slice — same key {{A,B,{family}}} mirrored; tests bidirectional symmetry.", connected, both_secured, 'P3', '', '', 0])
+    # sort: NF first (P0), then priority descending, then key — user asked NF first + sort by priority
+    all_rows.sort(key=lambda r: (0 if r[-1]==1 else 1, -int(r[7]) if str(r[7]).lstrip('-').isdigit() else 9999, r[0]))
+    for row in all_rows:
+        w.writerow(row[:-1])
+    print(f"wrote {out} total rows {total} sorted NF-first by priority desc", file=sys.stderr)
 
