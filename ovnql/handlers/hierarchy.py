@@ -453,3 +453,133 @@ def hierarchy(ctx,a):
     q=rows_query(cols, rows, text=_text)
     q._tree_text=_tree_copy
     return q
+
+@handler(arg('--log-dir', dest='log_dir', metavar='DIR', help='log dir'))
+def rulecount(ctx,a):
+    """show rulecount — distinct-union counts per hierarchy level (overall ACLs/L2/L3 2× + breakdown)."""
+    snap={}
+    try: snap=json.loads(gzip.open('/tmp/live.snap','rt').read())
+    except: pass
+    nb=snap.get('nb',{}).get('rows',{}) if isinstance(snap.get('nb'), dict) else snap.get('nb',{})
+    sb=snap.get('sb',{}).get('rows',{}) if isinstance(snap.get('sb'), dict) else {}
+    idf={}
+    try:
+        from ..idf import IdfSource
+        from ..cli import _snapshot_idf_data
+        snap_idf=_snapshot_idf_data(ctx.opts, ctx.engine) if hasattr(ctx,'opts') and ctx.opts else None
+        idf=IdfSource(snapshot_data=snap_idf).load() if snap_idf else IdfSource().load()
+    except: idf={}
+    pg_map={}; pg_acls={}
+    for pg in (nb.get('Port_Group') or []):
+        name=pg.get('name')
+        if name: pg_map[name]=pg
+        raw=pg.get('acls'); acls=[]
+        if isinstance(raw, list) and len(raw)==2 and raw[0]=='set':
+            for it in raw[1]:
+                if isinstance(it, list) and it[0]=='uuid': acls.append(it[1])
+        elif isinstance(raw, list) and len(raw)==2 and raw[0]=='uuid': acls=[raw[1]]
+        if name: pg_acls[name]=acls
+    acl_by_uuid={_parse_uuid(ac.get('_uuid')):ac for ac in (nb.get('ACL') or []) if _parse_uuid(ac.get('_uuid'))}
+    pc_vip=os.environ.get('OVNQL_PC_VIP','10.35.138.217')
+    pc_ip=os.environ.get('OVNQL_PC_IP','10.35.138.216')
+    rows, chassis_by_name, chassis_by_hostname, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts, switch_to_hostnames = _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid)
+    # L2/L3 aggregates
+    _lsp_by_uuid={_parse_uuid(lsp.get('_uuid')):lsp for lsp in (nb.get('Logical_Switch_Port') or []) if _parse_uuid(lsp.get('_uuid'))}
+    sw_l2={}
+    for ls in (nb.get('Logical_Switch') or []):
+        name=ls.get('name')
+        if not name: continue
+        puuids=set(_parse_uuid_set(ls.get('ports')))
+        lsps=[_lsp_by_uuid.get(pu) for pu in puuids]
+        lsps=[x for x in lsps if x]
+        sw_l2[name]={'total':len(lsps),'vif':sum(1 for x in lsps if not x.get('type')),'router':sum(1 for x in lsps if x.get('type')=='router'),'localnet':sum(1 for x in lsps if x.get('type')=='localnet')}
+    lr_l3={}
+    for lr in (nb.get('Logical_Router') or []):
+        name=lr.get('name')
+        if not name: continue
+        lr_l3[name]={'lrp':len(_parse_uuid_set(lr.get('ports'))),'pbr':len(_parse_uuid_set(lr.get('policies'))),'static':len(_parse_uuid_set(lr.get('static_routes'))),'nat':len(_parse_uuid_set(lr.get('nat'))),'lb':len(_parse_uuid_set(lr.get('load_balancer'))),'ha':lr.get('ha_chassis_group')}
+    sw_extra={}
+    for ls in (nb.get('Logical_Switch') or []):
+        name=ls.get('name')
+        if not name: continue
+        sw_extra[name]={'dns':len(_parse_uuid_set(ls.get('dns_records'))),'lb':len(_parse_uuid_set(ls.get('load_balancer'))),'qos':len(_parse_uuid_set(ls.get('qos_rules'))),'acl_direct':len(_parse_uuid_set(ls.get('acls')))}
+    # FDB
+    tunnel_key_by_ls={}; dp_uuid_by_ls={}
+    for dpb in (sb.get('Datapath_Binding') or []):
+        tk=dpb.get('tunnel_key')
+        ls_name=_map_get(dpb.get('external_ids')).get('logical-switch') or _map_get(dpb.get('external_ids')).get('name')
+        if not ls_name: ls_name=_map_get(dpb.get('external_ids')).get('name2')
+        if ls_name and tk is not None:
+            dpb_name=_map_get(dpb.get('external_ids')).get('name') or ls_name
+            if dpb_name: tunnel_key_by_ls[dpb_name]=tk; dp_uuid_by_ls[dpb_name]=_parse_uuid(dpb.get('_uuid'))
+    fdb_by_ls=defaultdict(int); fdb_by_dp=defaultdict(int)
+    for fdb in (sb.get('FDB') or []):
+        dp_key=fdb.get('dp_key')
+        if dp_key is not None:
+            fdb_by_dp[str(dp_key)]+=1
+            for ls_name, tk in tunnel_key_by_ls.items():
+                if tk==dp_key: fdb_by_ls[ls_name]+=1; break
+    n_policies=len(set(r['policy'] for r in rows if r['policy']))
+    n_routers=len([k for k in lr_to_switches.keys() if k and k!='(no-router)'])
+    n_switches=len(set(r['switch'] for r in rows if r['switch']))
+    n_hosts=len(chassis_by_name)
+    n_vms=len(set(r['vm'] for r in rows if r['vm'] and not r['vm'].startswith('port_')))
+    n_ports=len(set(r['port'] for r in rows if r['port'] and not r['port'].startswith('(no-')))
+    n_pgs=len(set(r['pg'] for r in rows if r['pg']!='(no-pg)'))
+    n_acls=len(set(aid for ids in pg_acls.values() for aid in ids))
+    n_pbr=sum(v['pbr'] for v in lr_l3.values())
+    n_static=sum(v['static'] for v in lr_l3.values())
+    n_nat_nb=len(nb.get('NAT') or [])
+    n_lb_nb=len(nb.get('Load_Balancer') or [])
+    n_rules=len(rows)
+    n_lbs=sum(v.get('lb',0) for v in lr_l3.values()) + sum(v.get('lb',0) for v in sw_extra.values())
+    n_dns=sum(v.get('dns',0) for v in sw_extra.values())
+    n_fdb=sum(fdb_by_dp.values())
+    n_mac=len(sb.get('MAC_Binding') or [])
+    n_ha=len(nb.get('HA_Chassis_Group') or [])
+    n_as=len(nb.get('Address_Set') or [])
+    # build text with 2× overall headers + per-level breakdown
+    lines=[]
+    lines.append(f"Overall before PC — Policy {n_policies} | overall ACLs {n_acls} (PGs {n_pgs} rules {n_rules} AS {n_as}) | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} (vif {sum(v['vif'] for v in sw_l2.values())}/router {sum(v['router'] for v in sw_l2.values())}/localnet {sum(v['localnet'] for v in sw_l2.values())} DNS {n_dns} FDB {n_fdb} MAC {n_mac}) | overall L3 Router {n_routers} (lrp {sum(v['lrp'] for v in lr_l3.values())} PBR {n_pbr} static {n_static} NAT {n_nat_nb} LB {n_lb_nb} HA {n_ha}) | Hosts {n_hosts} VMs {n_vms} Ports {n_ports}")
+    lines.append(f"PC {pc_vip} ({pc_ip})  overall ACLs {n_acls} | overall L2 {n_switches} switches LSP {sum(v['total'] for v in sw_l2.values())} | overall L3 Router {n_routers} NAT {n_nat_nb} LB {n_lb_nb} rules {n_rules}  [2nd time at PC level — same overall totals]  policies {n_policies} AS {n_as} DNS {n_dns} HA {n_ha} hosts {n_hosts} VMs {n_vms} ports {n_ports}")
+    lines.append("  counting: distinct union per level — port ACLs → VM → host → switch → router → policy (no double-count); PBR at router/switch, ACL at switch+VM/port; host routes via switch→router")
+    lines.append("")
+    lines.append("rulecount — per-level distinct-union counts (ovnql show rulecount / verify hierarchy):")
+    lines.append(f"  PC {pc_vip}  policies {n_policies} routers {n_routers} switches {n_switches} hosts {n_hosts} VMs {n_vms} ports {n_ports} PGs {n_pgs} ACLs {n_acls} rules {n_rules}")
+    # per-router
+    for rname in sorted(set(r['router'] for r in rows)):
+        rrs=[x for x in rows if x['router']==rname]
+        l3=lr_l3.get(rname,{})
+        racls=len(set(aid for x in rrs for aid in (pg_acls.get(x['pg']) or []))) if rrs else 0
+        rhosts=len(set(x['host'] for x in rrs if x['host']))
+        rswitches=len(set(x['switch'] for x in rrs))
+        rvms=len(set(x['vm'] for x in rrs if x['vm']))
+        lines.append(f"    router {rname}  PGs {len(set(x['pg'] for x in rrs))} ACLs {racls} switches {rswitches} hosts {rhosts} VMs {rvms} rules {len(rrs)}  lrp {l3.get('lrp',0)} PBR {l3.get('pbr',0)} static {l3.get('static',0)} NAT {l3.get('nat',0)} LB {l3.get('lb',0)}")
+    # per-switch top 8
+    for sw in sorted(set(r['switch'] for r in rows))[:12]:
+        swrs=[x for x in rows if x['switch']==sw]
+        l2=sw_l2.get(sw,{}); extra=sw_extra.get(sw,{})
+        sw_acls=len(set(aid for x in swrs for aid in (pg_acls.get(x['pg']) or []))) if swrs else 0
+        lines.append(f"    switch {sw[:48]}  ACL {sw_acls} L2 vif {l2.get('vif',0)}/router {l2.get('router',0)}/localnet {l2.get('localnet',0)} total {l2.get('total',0)} FDB {fdb_by_ls.get(sw,0)} DNS {extra.get('dns',0)} LB {extra.get('lb',0)} hosts {len(switch_to_hostnames.get(sw,set()) or switch_to_hosts.get(sw,set()))} rules {len(swrs)}")
+    # log
+    log_dir=getattr(a,'log_dir',None) or os.environ.get('OVNQL_RULE_LOG_DIR') or '/tmp/rule_match_logs'
+    try:
+        if log_dir:
+            pp=Path(log_dir); pp.mkdir(parents=True, exist_ok=True)
+            ts=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            pp.joinpath('rulecount.log').write_text("\n".join(lines))
+    except: pass
+    cols={'level':'VARCHAR','name':'VARCHAR','count':'INTEGER','detail':'VARCHAR'}
+    qrows=[]
+    qrows.append({'level':'PC','name':pc_vip,'count':n_rules,'detail':f'policies {n_policies} routers {n_routers} switches {n_switches} hosts {n_hosts} VMs {n_vms} ports {n_ports} PGs {n_pgs} ACLs {n_acls}'})
+    for rname in sorted(set(r['router'] for r in rows)):
+        rrs=[x for x in rows if x['router']==rname]
+        qrows.append({'level':'router','name':rname,'count':len(rrs),'detail':f"PGs {len(set(x['pg'] for x in rrs))} ACLs {len(set(aid for x in rrs for aid in (pg_acls.get(x['pg']) or [])))} switches {len(set(x['switch'] for x in rrs))}"})
+    for sw in sorted(set(r['switch'] for r in rows)):
+        swrs=[x for x in rows if x['switch']==sw]
+        qrows.append({'level':'switch','name':sw,'count':len(swrs),'detail':f"L2 {sw_l2.get(sw,{}).get('total',0)} FDB {fdb_by_ls.get(sw,0)}"})
+    _text_str="\n".join(lines)
+    def _text(rows, full=False): return _text_str
+    q=rows_query(cols, qrows, text=_text, empty='no rulecount')
+    q._text_str=_text_str
+    return q
