@@ -186,11 +186,11 @@ For each "winning policy" flow (no `added` note):
 
 ## 16. Risks & Mitigations
 
-- **No traffic.csv yet**: treat this doc as contract; generate `tools/traffic/traffic.csv` from your export or hand you the schema to fill.
+- **No traffic.csv yet**: done — `tools/traffic/traffic.csv` committed from `/home/rakeshkumar.r/traffic.csv` (SHA256 `2feaa1b798e8d70cd056a28dba60808cebcdc0eedf0d64e0652b184016423c4b`).
 - **HV mapping drift**: cache `Chassis._uuid → hostname → tunnel_ip (Encap.ip)` per SB poll; no IDF for host.
 - **ovs-ofctl flaps**: retry with backoff, assert cookie exists before delta.
 - **UDP/ICMP ambiguity**: UDP ALLOW requires reply payload; ICMP code matters per `protocol` col.
 
 ---
-Next: paste the 10 answers from §1 + attach `traffic.csv` (or confirm I may scaffold it empty). I will add `tools/traffic/traffic.csv` + harness skeleton and open a PR on `experimental` for your ACK before any packet is sent.
+Next: paste the 10 answers from §1 (`a1/b1/nf1/nf2 SSH+IP/MAC/HV`, `ovn-nbctl/sb/trace` + `ovs-ofctl br-int` + `tcpdump` access, policy mutation API vs hand, cleanup scope). No packet until §4 gate (730 distinct ALLOW + NF fwd) passes and you ACK gates before P0 T12/13, each NF-off, W4, W5.
 
