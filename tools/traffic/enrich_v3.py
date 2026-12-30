@@ -294,7 +294,7 @@ if out is None:
     out = Path("traffic.enriched.csv")
 out.parent.mkdir(parents=True, exist_ok=True)
 
-cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
+cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","label","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
 all_rows = []
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
@@ -358,7 +358,15 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         if sh_str not in seen:
                             chain_shorts.append(sh_str)
                             seen.add(sh_str)
-                    label_shorts = chain_shorts[:3]
+                    # build prio_code chain for label (ss_iso_over_allow style) — user asked 1073>1075 etc must be visible
+                    prio_chain = []
+                    seen_prio = set()
+                    for _, ac2, _, _, _, _, _, _ in sorted_lst:
+                        pc = prio_code(ac2.get('priority'))
+                        if pc not in seen_prio:
+                            prio_chain.append(pc)
+                            seen_prio.add(pc)
+                    label_shorts = prio_chain[:3]
                     final_action = top_acl.get('action') or 'unknown'
                     if 'allow' in final_action:
                         final_norm = 'allow'
@@ -366,11 +374,13 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         final_norm = 'deny'
                     else:
                         final_norm = final_action
-                    if len(chain_shorts) > 1:
-                        scenario_label = "_overriding_".join(label_shorts) + f"__{final_norm}"
+                    if len(prio_chain) > 1:
+                        scenario_label = "_over_".join(prio_chain[:3]) + f"__{final_norm}"
                     else:
-                        scenario_label = f"{label_shorts[0]}__{final_norm}" if label_shorts else f"__{final_norm}"
+                        scenario_label = f"{prio_chain[0]}__{final_norm}" if prio_chain else f"__{final_norm}"
+                    # keep full policy chain for overriding_chain too + prio list
                     overriding_chain = " > ".join([f"{s}({prio_code(sorted_lst[idx][1].get('priority'))}={sorted_lst[idx][1].get('priority')})" for idx, s in enumerate(chain_shorts)])
+                    prio_list_str = " > ".join([f"{prio_code(a.get('priority'))}={a.get('priority')}({tier_of(a.get('priority'))})" for _,a,_,_,_,_,_,_ in sorted_lst])
                     policies_involved = ";".join(sorted({",".join(sorted(s)) for _, _, _, _, _, _, s, _ in sorted_lst if s}))
                     # precompute per-pair policy sets for reason
                     a_set = set()
@@ -528,7 +538,8 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
-                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
+                        label_val = " > ".join(prio_chain)
+                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
                         total += 1
                 # simple reasons for the synthetic none rows
                 simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
