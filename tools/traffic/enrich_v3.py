@@ -15,11 +15,15 @@ _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument('--all', action='store_true', help='generate all VM pairs')
 _parser.add_argument('--top', type=int, default=None, help='top N hottest VMs by ACL count')
 _parser.add_argument('--limit-pairs', type=int, default=None, help='cap pairs for testing')
+_parser.add_argument('--shard', type=int, default=None, help='shard index 0..num-shards-1')
+_parser.add_argument('--num-shards', type=int, default=None, help='total shards')
 _args, _unknown = _parser.parse_known_args()
 # default: --all unless top specified; for backward compat if neither, generate all per user request
 _GENERATE_ALL = _args.all or (_args.top is None)
 _TOP_N = _args.top
 _LIMIT_PAIRS = _args.limit_pairs
+_SHARD = _args.shard
+_NUM_SHARDS = _args.num_shards
 
 # ------------------------------------------------------------------ adaptive imports (PC vs local layout)
 def get_engine():
@@ -366,15 +370,18 @@ if len(global_ports) > 30:
 print(f"global_ports {len(global_ports)} {global_ports[:10]}...", file=sys.stderr)
 
 # output path: prefer PC path if exists, else local repo path
-candidates = [Path("/home/nutanix/ovnql/tools/traffic/traffic.enriched.csv"),
+base_candidates = [Path("/home/nutanix/ovnql/tools/traffic/traffic.enriched.csv"),
               Path("/home/rakeshkumar.r/ovnql/tools/traffic/traffic.enriched.csv")]
 out = None
-for p in candidates:
+for p in base_candidates:
     if p.parent.exists():
         out = p
         break
 if out is None:
     out = Path("traffic.enriched.csv")
+if _SHARD is not None and _NUM_SHARDS:
+    out = out.with_name(f"traffic.enriched.shard{_SHARD}.csv")
+    print(f"shard {_SHARD}/{_NUM_SHARDS} -> {out}", file=sys.stderr)
 out.parent.mkdir(parents=True, exist_ok=True)
 
 cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","label","multi_card","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain",
@@ -385,22 +392,27 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
     w.writerow(cols)
     total = 0
     pair_cnt = 0
-    for i, a_uuid in enumerate(top_uuids):
-        for b_uuid in top_uuids[i+1:]:
-            pair_cnt += 1
-            if _LIMIT_PAIRS and pair_cnt > _LIMIT_PAIRS:
-                break
-            a_lsp_name = uuid_to_name.get(a_uuid) or next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == a_uuid), a_uuid)
-            b_lsp_name = uuid_to_name.get(b_uuid) or next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == b_uuid), b_uuid)
-            # pair heat for shortlisting: sum ACL counts of both VMs (hottest pairs first)
-            pair_heat = lsp_acl_count.get(a_lsp_name, 0) + lsp_acl_count.get(b_lsp_name, 0)
-            key_str = f"{{{a_lsp_name}<->{b_lsp_name}}}"
-            pgsA = port_to_pgs.get(a_lsp_name, set())
-            pgsB = port_to_pgs.get(b_lsp_name, set())
-            union_pgs = pgsA | pgsB
-            both_secured = 'yes' if pgsA and pgsB else 'no'
-            connected = 'yes' if pgsA & pgsB else 'no'
-            for family in ('ip4', 'ip6'):
+    all_pairs = [(top_uuids[i], top_uuids[j]) for i in range(len(top_uuids)) for j in range(i+1, len(top_uuids))]
+    if _LIMIT_PAIRS:
+        all_pairs = all_pairs[:_LIMIT_PAIRS]
+    if _SHARD is not None and _NUM_SHARDS:
+        _chunk = (len(all_pairs) + _NUM_SHARDS - 1) // _NUM_SHARDS
+        _s, _e = _SHARD * _chunk, min((_SHARD+1)*_chunk, len(all_pairs))
+        print(f"shard slice {_s}:{_e} of {len(all_pairs)} ({_e-_s} pairs)", file=sys.stderr)
+        all_pairs = all_pairs[_s:_e]
+    for a_uuid, b_uuid in all_pairs:
+        pair_cnt += 1
+        a_lsp_name = uuid_to_name.get(a_uuid) or next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == a_uuid), a_uuid)
+        b_lsp_name = uuid_to_name.get(b_uuid) or next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == b_uuid), b_uuid)
+        # pair heat for shortlisting: sum ACL counts of both VMs (hottest pairs first)
+        pair_heat = lsp_acl_count.get(a_lsp_name, 0) + lsp_acl_count.get(b_lsp_name, 0)
+        key_str = f"{{{a_lsp_name}<->{b_lsp_name}}}"
+        pgsA = port_to_pgs.get(a_lsp_name, set())
+        pgsB = port_to_pgs.get(b_lsp_name, set())
+        union_pgs = pgsA | pgsB
+        both_secured = 'yes' if pgsA and pgsB else 'no'
+        connected = 'yes' if pgsA & pgsB else 'no'
+        for family in ('ip4', 'ip6'):
                 sip = ip_for_lsp(a_lsp_name, family)
                 dip = ip_for_lsp(b_lsp_name, family)
                 vm_src_ips = ";".join(lsp_ips.get(a_lsp_name, [])[:6]) or "unknown"
