@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""enrich_v3 — live OVN NB/SB + IDF provenance, exhaustive port combos per {A,B,family}
+with elaborate why: which policies involved, what without overriding, what changed with it.
+Label grammar: <high>_overriding_<second>__<final> e.g. quarant_overriding_app__allow, isol_overriding_app__deny
+"""
+import csv
+import re
+import sys
+from pathlib import Path
+from collections import defaultdict
+
+# ------------------------------------------------------------------ adaptive imports (PC vs local layout)
+def get_engine():
+    for base in ('/home/nutanix', '/home/nutanix/ovnql', '/home/rakeshkumar.r', '/home/rakeshkumar.r/ovnql'):
+        try:
+            if base not in sys.path:
+                sys.path.insert(0, base)
+            import ovnql.cli as c  # type: ignore
+            from ovnql.handlers.hierarchy import _parse_uuid, _parse_uuid_set, _map_get  # type: ignore
+            # verify hierarchy exists
+            return c, _parse_uuid, _parse_uuid_set, _map_get
+        except Exception as e:
+            # print for debug on failure
+            # print(f"try base {base} fail {e}", file=sys.stderr)
+            continue
+    # fallback flat (should not happen)
+    try:
+        import cli as c  # type: ignore
+        from handlers.hierarchy import _parse_uuid, _parse_uuid_set, _map_get  # type: ignore
+        return c, _parse_uuid, _parse_uuid_set, _map_get
+    except Exception as e:
+        print(f"engine import failed: {e}", file=sys.stderr)
+        raise
+
+c, _parse_uuid, _parse_uuid_set, _map_get = get_engine()
+
+opts, _ = c.shared().parse_known_args(['show', 'rule-count'])
+eng = c.make_engine(opts)
+data = eng.fetch([('ovn_nb', 'ACL'), ('ovn_nb', 'Port_Group'), ('ovn_nb', 'Logical_Switch_Port'),
+                  ('ovn_nb', 'Logical_Switch'), ('ovn_nb', 'Address_Set'), ('ovn_nb', 'NB_Global'),
+                  ('ovn_nb', 'Logical_Router')])
+acls = data[('ovn_nb', 'ACL')]
+pgs = data[('ovn_nb', 'Port_Group')]
+lsps = data[('ovn_nb', 'Logical_Switch_Port')]
+ass = data[('ovn_nb', 'Address_Set')]
+
+# IDF provenance for PG->policy short name (best effort)
+prov = {}
+try:
+    try:
+        from ovnql.idf import IdfSource  # packaged
+        from ovnql.verify_portsets import collect_all_port_sets
+    except Exception:
+        from idf import IdfSource  # flat
+        from verify_portsets import collect_all_port_sets
+    idf = IdfSource().load()
+    res = collect_all_port_sets(idf)
+    prov = res.get('provenance_map') or {}
+    print(f"IDF provenance PGs {len(prov)}", file=sys.stderr)
+except Exception as e:
+    print(f"IDF load fail {e} — continuing without policy names", file=sys.stderr)
+    prov = {}
+
+
+pg_map = {}
+pg_acls = {}
+for pg in pgs:
+    n = pg.get('name')
+    if n:
+        pg_map[n] = pg
+        pg_acls[n] = _parse_uuid_set(pg.get('acls'))
+
+acl_by_uuid = { _parse_uuid(a['_uuid']): a for a in acls if _parse_uuid(a['_uuid']) }
+as_by_name = { a['name']: a for a in ass }
+
+def short_name(long_name: str) -> str:
+    ln = (long_name or '').lower()
+    if 'quarantine' in ln:
+        return 'quarant'
+    if 'isolation' in ln or ln.startswith('isol') or '_isol' in ln:
+        if 'global_multi' in ln:
+            return 'isol_global'
+        if 'vlan_two' in ln or 'two_env' in ln:
+            return 'isol_vlan'
+        if 'vpc2_multi' in ln:
+            return 'isol_vpc2'
+        return 'isol'
+    if 'shared_service' in ln:
+        if 'global' in ln:
+            return 'app_global_shared'
+        if 'vlan' in ln:
+            return 'app_vlan_shared'
+        if 'vpc2' in ln or 'vpc1_vpc2' in ln:
+            return 'app_vpc2_shared'
+        if 'vpc1' in ln:
+            return 'app_vpc_shared'
+        return 'app_shared'
+    if 'app_policy' in ln:
+        if 'global' in ln:
+            if 'app_policy_2' in ln:
+                return 'app_global2'
+            return 'app_global'
+        if 'vlan' in ln:
+            if '_with_nf' in ln:
+                return 'app_vlan_nf'
+            if 'without_nf' in ln:
+                return 'app_vlan'
+            return 'app_vlan'
+        if 'vpc1_vpc2' in ln:
+            return 'app_vpc2'
+        if 'vpc1' in ln:
+            return 'app_vpc'
+        return 'app'
+    if 'vdi' in ln:
+        if 'global' in ln:
+            return 'app_global_vdi'
+        if 'vlan' in ln:
+            return 'app_vlan_vdi'
+        return 'app_vdi'
+    return ln.replace('pc1_', '').replace('pc_', '').replace(' ', '_')[:28] or 'unknown'
+
+pg_to_pols_short = {}
+pg_to_pols_long = {}
+for low, plist in prov.items():
+    pg_name = 'port_group_' + low.replace('-', '_')
+    for pr in plist:
+        nm = pr.get('policy_name') or ''
+        pu = pr.get('policy_uuid') or ''
+        ptype = pr.get('policy_type') or ''
+        sh = short_name(nm)
+        pg_to_pols_short.setdefault(pg_name, set()).add(sh)
+        pg_to_pols_long.setdefault(pg_name, set()).add((nm, pu, ptype))
+
+# LSP -> PGs
+port_to_pgs = defaultdict(set)
+lsp_uuid_to_name = {}
+for l in lsps:
+    uid = _parse_uuid(l['_uuid'])
+    if uid:
+        lsp_uuid_to_name[uid] = l['name']
+for pg in pgs:
+    n = pg.get('name')
+    for pu in _parse_uuid_set(pg.get('ports')):
+        lname = lsp_uuid_to_name.get(pu)
+        if lname:
+            port_to_pgs[lname].add(n)
+
+vm_lsps = [l for l in lsps if (l.get('type') in ('', None)) and not l.get('name', '').startswith('child-port')]
+
+lsp_acl_count = {}
+for l in vm_lsps:
+    name = l.get('name')
+    cnt = sum(len(pg_acls.get(pg, [])) for pg in port_to_pgs.get(name, []))
+    lsp_acl_count[name] = cnt
+top_names = sorted(lsp_acl_count.items(), key=lambda x: -x[1])[:4]
+top_uuids = []
+for name, _ in top_names:
+    for l in vm_lsps:
+        if l['name'] == name:
+            top_uuids.append(_parse_uuid(l['_uuid']))
+            break
+print(f"top LSPs {top_names}", file=sys.stderr)
+
+# collect IPs per LSP
+lsp_ips = defaultdict(list)
+for l in vm_lsps:
+    for addr in (l.get('addresses') or []):
+        for tok in str(addr).split():
+            if re.match(r'^\d+\.\d+\.\d+\.\d+(/\d+)?$', tok) or (':' in tok and tok.count(':') >= 2 and len(tok) > 6):
+                if tok.count(':') == 5 and len(tok) == 17:
+                    continue
+                lsp_ips[l['name']].append(tok)
+as_ref_re = re.compile(r'\$([a-zA-Z0-9_]+)')
+for pg in pgs:
+    n = pg.get('name')
+    for aid in _parse_uuid_set(pg.get('acls')):
+        acl = acl_by_uuid.get(aid)
+        if not acl:
+            continue
+        m = acl.get('match') or ''
+        for as_name in as_ref_re.findall(m):
+            aset = as_by_name.get(as_name)
+            if not aset:
+                continue
+            for ip in (aset.get('addresses') or []):
+                for lsp_name in [k for k, v in port_to_pgs.items() if n in v]:
+                    if ip not in lsp_ips[lsp_name]:
+                        lsp_ips[lsp_name].append(ip)
+
+def ip_for_lsp(lsp_name, family):
+    for ip in lsp_ips.get(lsp_name, []):
+        clean = ip.split('/')[0]
+        if family == 'ip4' and '.' in clean and ':' not in clean:
+            return clean
+        if family == 'ip6' and ':' in clean:
+            return clean
+    for ip in lsp_ips.get(lsp_name, []):
+        if family == 'ip4' and '.' in ip:
+            return ip.split('/')[0]
+        if family == 'ip6' and ':' in ip:
+            return ip.split('/')[0]
+    return 'unknown'
+
+range_re = re.compile(r'tcp\.dst\s*>=\s*(\d+)\s*&&\s*tcp\.dst\s*<=\s*(\d+)|udp\.dst\s*>=\s*(\d+)\s*&&\s*udp\.dst\s*<=\s*(\d+)', re.I)
+single_re = re.compile(r'tcp\.dst\s*==\s*(\d+)|udp\.dst\s*==\s*(\d+)', re.I)
+
+def expand_ports(match: str):
+    pts = set()
+    for m in range_re.finditer(match):
+        g = m.groups()
+        if g[0] and g[1]:
+            lo, hi = int(g[0]), int(g[1])
+            # treat 0-65535 or any range >100 ports as wildcard (any)
+            if lo == 0 and hi == 65535:
+                continue
+            if hi - lo > 100:
+                continue
+            for p in range(lo, hi+1):
+                if 1 <= p <= 65535:
+                    pts.add(p)
+        if g[2] and g[3]:
+            lo, hi = int(g[2]), int(g[3])
+            if lo == 0 and hi == 65535:
+                continue
+            if hi - lo > 100:
+                continue
+            for p in range(lo, hi+1):
+                if 1 <= p <= 65535:
+                    pts.add(p)
+    for m in single_re.finditer(match):
+        if m.group(1):
+            pts.add(int(m.group(1)))
+        if m.group(2):
+            pts.add(int(m.group(2)))
+    return pts
+
+# output path: prefer PC path if exists, else local repo path
+candidates = [Path("/home/nutanix/ovnql/tools/traffic/traffic.enriched.csv"),
+              Path("/home/rakeshkumar.r/ovnql/tools/traffic/traffic.enriched.csv")]
+out = None
+for p in candidates:
+    if p.parent.exists():
+        out = p
+        break
+if out is None:
+    out = Path("traffic.enriched.csv")
+out.parent.mkdir(parents=True, exist_ok=True)
+
+cols = ["key","family","src","dst","slice","direction","acl_uuid","priority","action","label",
+        "rule_description","match","dest_port","proto","src_ip","dst_ip","vm_src_ips","vm_dst_ips",
+        "scenario_label","allow_deny_reason","nf_reason","reason","connected","both_secured",
+        "p_level","policies_involved","overriding_chain"]
+with open(out, 'w', newline='', encoding='utf-8') as f:
+    w = csv.writer(f)
+    w.writerow(cols)
+    total = 0
+    for i, a_uuid in enumerate(top_uuids):
+        for b_uuid in top_uuids[i+1:]:
+            a_lsp_name = next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == a_uuid), a_uuid)
+            b_lsp_name = next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == b_uuid), b_uuid)
+            key_str = f"{{{a_lsp_name}<->{b_lsp_name}}}"
+            pgsA = port_to_pgs.get(a_lsp_name, set())
+            pgsB = port_to_pgs.get(b_lsp_name, set())
+            union_pgs = pgsA | pgsB
+            both_secured = 'yes' if pgsA and pgsB else 'no'
+            connected = 'yes' if pgsA & pgsB else 'no'
+            for family in ('ip4', 'ip6'):
+                sip = ip_for_lsp(a_lsp_name, family)
+                dip = ip_for_lsp(b_lsp_name, family)
+                vm_src_ips = ";".join(lsp_ips.get(a_lsp_name, [])[:6]) or "unknown"
+                vm_dst_ips = ";".join(lsp_ips.get(b_lsp_name, [])[:6]) or "unknown"
+                cand = []
+                for pg in union_pgs:
+                    pols_short = pg_to_pols_short.get(pg, set())
+                    pols_long = pg_to_pols_long.get(pg, set())
+                    for aid in pg_acls.get(pg, []):
+                        acl = acl_by_uuid.get(aid)
+                        if not acl:
+                            continue
+                        m = acl.get('match') or ''
+                        is_v4 = 'ip4' in m
+                        is_v6 = 'ip6' in m
+                        is_any = '1 &&' in m and not is_v4 and not is_v6
+                        if family == 'ip4' and is_v6 and not is_v4 and not is_any:
+                            continue
+                        if family == 'ip6' and is_v4 and not is_v6 and not is_any:
+                            continue
+                        pts = expand_ports(m)
+                        proto = 'tcp' if 'tcp' in m else 'udp' if 'udp' in m else 'icmp' if 'icmp' in m.lower() else 'ip'
+                        if not pts:
+                            cand.append((aid, acl, m, None, proto, pg, pols_short, pols_long))
+                        else:
+                            for pt in pts:
+                                cand.append((aid, acl, m, pt, proto, pg, pols_short, pols_long))
+                distinct_ports = sorted({pt for _, _, _, pt, _, _, _, _ in cand if pt is not None})
+                group_map = defaultdict(list)
+                for aid, acl, m, pt, proto, pg, shorts, lng in cand:
+                    key_pt = pt if pt is not None else 'any'
+                    gkey = (acl.get('direction') or 'unknown', proto, key_pt)
+                    group_map[gkey].append((aid, acl, m, pt, proto, pg, shorts, lng))
+                for gkey, lst in group_map.items():
+                    direction, proto_g, port_g = gkey
+                    sorted_lst = sorted(lst, key=lambda x: x[1].get('priority', 0), reverse=True)
+                    top_acl = sorted_lst[0][1]
+                    top_pg = sorted_lst[0][5]
+                    second_acl = sorted_lst[1][1] if len(sorted_lst) > 1 else None
+                    second_pg = sorted_lst[1][5] if len(sorted_lst) > 1 else None
+                    chain_shorts = []
+                    seen = set()
+                    for _, ac2, _, _, _, pg2, sh2, _ in sorted_lst:
+                        sh_str = "/".join(sorted(sh2)) if sh2 else pg2.replace('port_group_', '')[:16]
+                        if sh_str not in seen:
+                            chain_shorts.append(sh_str)
+                            seen.add(sh_str)
+                    label_shorts = chain_shorts[:3]
+                    final_action = top_acl.get('action') or 'unknown'
+                    if 'allow' in final_action:
+                        final_norm = 'allow'
+                    elif 'drop' in final_action:
+                        final_norm = 'deny'
+                    else:
+                        final_norm = final_action
+                    if len(chain_shorts) > 1:
+                        scenario_label = "_overriding_".join(label_shorts) + f"__{final_norm}"
+                    else:
+                        scenario_label = f"{label_shorts[0]}__{final_norm}" if label_shorts else f"__{final_norm}"
+                    overriding_chain = " > ".join([f"{s}({sorted_lst[idx][1].get('priority')})" for idx, s in enumerate(chain_shorts)])
+                    policies_involved = ";".join(sorted({",".join(sorted(s)) for _, _, _, _, _, _, s, _ in sorted_lst if s}))
+                    # precompute per-pair policy sets for reason
+                    a_set = set()
+                    for pg in pgsA:
+                        s = pg_to_pols_long.get(pg)
+                        if s:
+                            a_set.add(short_name(next(iter(s))[0]))
+                        else:
+                            a_set.add(pg[:18])
+                    b_set = set()
+                    for pg in pgsB:
+                        s = pg_to_pols_long.get(pg)
+                        if s:
+                            b_set.add(short_name(next(iter(s))[0]))
+                        else:
+                            b_set.add(pg[:18])
+                    a_shorts_str = ",".join(sorted(a_set)[:4])
+                    b_shorts_str = ",".join(sorted(b_set)[:4])
+                    for aid, acl, m, pt, proto, pg, shorts, lng in sorted_lst:
+                        prio = acl.get('priority')
+                        act = acl.get('action')
+                        dirn = acl.get('direction')
+                        label_orig = (acl.get('external_ids') and _map_get(acl.get('external_ids')).get('security_group_rule')) or pg
+                        # 2-place + connected elaboration
+                        if both_secured == 'yes':
+                            place_expl = (f"Both VMs secured — A {a_lsp_name} has {len(pgsA)} PGs [{a_shorts_str}] and B {b_lsp_name} has {len(pgsB)} PGs [{b_shorts_str}]. "
+                                          f"Why 2-place: OVN enforces in two HVs. First, sender HV must pass ls_in_acl (from-lport): inport==@PG(A) && {family} && match. "
+                                          f"Second, receiver HV must pass ls_out_acl (to-lport): outport==@PG(B) && {family} && match. "
+                                          f"Packet ALLOW only if BOTH HVs have an allow that matches this 5-tuple. One HV deny = packet DENY even if other allows. ")
+                        else:
+                            place_expl = f"Only one VM secured (PGs A={len(pgsA)} B={len(pgsB)}) — single-sided check; other side has no SG so any->none default applies. "
+                        if connected == 'yes':
+                            shared = pgsA & pgsB
+                            conn_expl = (f"VMs are Connected via shared PG(s) {shared}. Why it matters: same policy covers both VMs, so the same ACL priority must be present on both HVs for ALLOW. "
+                                         f"If shared PG has prio 1050 allow on port {port_g}, both sender and receiver will see it; if one HV lacks it, 2-place fails. "
+                                         f"This is 'both VMs secured AND connected' — test must verify ls_in_acl AND ls_out_acl both allow. ")
+                        else:
+                            conn_expl = (f"VMs are NOT connected (PG(A)∩PG(B)=∅, no shared Address_Set). Why it matters: no single policy covers both, so each VM is governed by its own PGs. "
+                                         f"A->B goes through A PGs at sender and B PGs at receiver, which may have different prio chains. "
+                                         f"Decision falls to any/none slices if no allow matches; default is NB_Global default drop (prio 0) plus explicit drop 1045/1001. "
+                                         f"Must test both connected and not-connected to prove OVN correctly isolates cross-policy. ")
+                        if len(sorted_lst) > 1:
+                            if acl == top_acl:
+                                sec_prio = second_acl.get('priority')
+                                sec_act = second_acl.get('action')
+                                sec_pg = second_pg
+                                sec_shorts = "/".join(sorted(pg_to_pols_short.get(sec_pg, set()))) or sec_pg[:16]
+                                top_shorts_str = "/".join(sorted(shorts)) or pg[:16]
+                                override_story = (f"Which policies involved: this 5-tuple ({family} {proto_g} port {port_g} dir {dirn}) is contested by {len(chain_shorts)} policies in prio order: {overriding_chain}. "
+                                                  f"Highest priority wins — this ACL prio {prio} {act} at PG {pg} [{top_shorts_str}] overrides prio {sec_prio} {sec_act} at PG {sec_pg} [{sec_shorts}]. "
+                                                  f"Without overriding policy: remove this top ACL, next winner is prio {sec_prio} {sec_act} from {sec_pg} [{sec_shorts}] via match `{second_acl.get('match','')[:160]}` — that rule alone would decide, so packet would be {'ALLOW' if 'allow' in (sec_act or '') else 'DENY'}. "
+                                                  f"With overriding policy: top prio {prio} outranks {sec_prio} (OVN higher number wins within tier; 1077>1073, 1050>1045, etc.), so packet is {'ALLOW' if 'allow' in (act or '') else 'DENY'} at {dirn}. "
+                                                  f"Why test both: to prove priority arbiter and shadowing is per-port. Same key tested on complementary port where overriding PG has no ACL proves complement override — e.g., isol covers 9002 but not 9001, so 9001 must still allow to prove isol scope. "
+                                                  f"Plain: App says both VMs should talk on selected port {port_g}, Quarantine/Isol tells not to talk — here Quarantine prio {prio} wins over App prio {sec_prio}, so talk is blocked. ")
+                            else:
+                                top_prio = top_acl.get('priority')
+                                top_act = top_acl.get('action')
+                                top_pg_sh = "/".join(sorted(pg_to_pols_short.get(top_pg, set()))) or top_pg[:16]
+                                override_story = (f"Shadowed — higher prio {top_prio} {top_act} at PG {top_pg} [{top_pg_sh}] wins over this ACL prio {prio} {act} at PG {pg}. "
+                                                  f"Without overriding: this prio {prio} {act} would be winner and packet would be {'ALLOW' if 'allow' in (act or '') else 'DENY'}. "
+                                                  f"With overriding: this row loses, packet follows top {top_prio} {top_act} = {'ALLOW' if 'allow' in (top_act or '') else 'DENY'}. "
+                                                  f"Why keep shadowed row: proves per-port isolation — same VMs different port at same prio {prio} could be tie-break (OVN insertion order), so we keep both rows in same {{A,B,{family}}} key to force exhaustive port coverage. ")
+                        else:
+                            override_story = (f"No competing ACL at same (dir={dirn} proto={proto_g} port={port_g}) — this ACL prio {prio} {act} is sole decider for that 5-tuple. "
+                                              f"Without it: packet would hit any/none slice (1 && outport==@PG) then NB_Global default drop (prio 0 + explicit drop 1045/1001) = DENY. "
+                                              f"With it: prio {prio} {act} decides, packet is {'ALLOW' if 'allow' in (act or '') else 'DENY'}. "
+                                              f"Tests straight-through P3 and single-ACL correctness. ")
+                        if port_g != 'any':
+                            slice_expl = (f"Slice: dest_port {port_g} {proto_g} is one of {len(distinct_ports)} distinct ports on this key — exhaustive per {{A,B,{family}}}. "
+                                          f"Mutual-exclusive: port 9002 vs 9001 can have different verdicts (different ACLs, different prio chains). "
+                                          f"Complement override: if isol/quarant ACL covers 9002 but not 9001, we must also test 9001 where App allow wins to prove isolation scope. "
+                                          f"Direction slice: src->dst covers this exact dst; src->any covers 1 && outport==@PG (no dst filter); src->none is default drop. ")
+                        else:
+                            slice_expl = "Slice: any-port (match 1 && outport==@PG or no tcp.dst) — covers any destination; tests src->any/dst->any inside same key. "
+                        # NF reason
+                        nf_val = None
+                        try:
+                            nf_val = acl.get('network_function_group')
+                        except Exception:
+                            nf_val = None
+                        if not nf_val:
+                            try:
+                                nf_val = _map_get(acl.get('external_ids')).get('network_function_group')
+                            except Exception:
+                                pass
+                        if nf_val:
+                            nf_reason = f"NF steering via network_function_group {nf_val} — packet redirected to service chain before ACL verdict; P0 proves NF bypass vs fallback."
+                        else:
+                            nf_reason = f"Native allow/deny (no NF) — App says talk on port {port_g}, Quarantine/Isol says do not talk; higher prio decides (see overriding story)."
+                        reason = place_expl + conn_expl + slice_expl + override_story
+                        reason += f" Family {family} separate key (ip4 10.35.136.x via AS vs ip6 fe80:: via AS, never merged). Direction {dirn} is {'sender HV from-lport' if 'from' in (dirn or '') else 'receiver HV to-lport' if 'to' in (dirn or '') else dirn} — 2-place check requires both HVs pass."
+                        reason = reason.replace('\n', ' ').strip()
+                        allow_deny_reason = f"{'ALLOW' if 'allow' in (act or '') else 'DENY'} by prio {prio} {dirn} final={final_norm} (top {top_acl.get('priority')} {top_acl.get('action')}) {'shadowed' if acl != top_acl else 'winner'}"
+                        rule_desc = f"Prio {prio} {act} {dirn} via PG {pg} ({'/'.join(sorted(shorts)) if shorts else 'no-provenance'}) policy {';'.join([x[0] for x in lng]) if lng else ''} : {m[:280]}"
+                        dest_port = str(port_g) if port_g != 'any' else ''
+                        p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
+                        if len(chain_shorts) > 1 and len(distinct_ports) > 1:
+                            p_level = 'P1'
+                        w.writerow([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, aid[:8] if isinstance(aid, str) else str(aid)[:8], prio, act, label_orig, rule_desc, m[:500], dest_port, proto_g, sip, dip, vm_src_ips, vm_dst_ips, scenario_label, allow_deny_reason, nf_reason, reason, connected, both_secured, p_level, policies_involved, overriding_chain])
+                        total += 1
+                w.writerow([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop prio 0 + explicit drop 1045/1001 if no higher allow', '', '', 'ip', sip, dip, vm_src_ips, vm_dst_ips, 'default__deny', 'DENY default drop', 'native default deny', f"Fallback not-connected: both_secured={both_secured} connected={connected} — no allow matched this {family} slice; packet hits any/none (1 && outport==@PG) then NB_Global default drop prio 0 + explicit drop 1045/1001. 2-place fails closed (deny by default). Must test to prove deny-closed.", connected, both_secured, 'P3', '', ''])
+                w.writerow([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', '', 0, 'drop', 'default', 'NB_Global default drop mirrored reverse', '', '', 'ip', dip, sip, vm_dst_ips, vm_src_ips, 'default__deny', 'DENY default drop', 'native default deny', f"Reverse {b_lsp_name}->{a_lsp_name} {family} none slice — same key {{A,B,{family}}} mirrored; tests bidirectional symmetry.", connected, both_secured, 'P3', '', ''])
+    print(f"wrote {out} total rows {total}", file=sys.stderr)
+
