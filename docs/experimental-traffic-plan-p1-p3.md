@@ -73,10 +73,12 @@ For each `Port_Group` containing `a1` or `b1`:
 
 - Fetch `PG.acls → ACL {_uuid, priority, direction, match, action, external_ids:{label,tier}, network_function_group}`. Parse `match` for `tcp.dst/udp.dst`, `icmp/icmp6`, `ip4/6.src/dst==$AS`, `inport==@PG / outport==@PG`. `1 && outport==@PG` = any slice.
 - **Same-port multi-priority (P1):** for fixed `A→B port 443`, collect ACLs in `PG(A)out ∪ PG(B)in` overlapping that 5-tuple across `specific + any` slices. If `|{priority}|>=2` with differing `action` (live PG `port_group_00ced450 nACL 12 prios [1004,1005,1064,1065]`), mark P1. Prove via `ovn-trace --ct=new → stage-hint first8(ACL) → LF cookie → ovs-ofctl br-int delta` on sender HV `ls_in_acl` vs receiver HV `ls_out_acl` (SB Chassis+Encap).
-- **Both-VM interplay:** need `from-lport` slice AND `to-lport` slice non-empty for same flow → test `A→B` and `B→A` on same port; either side can deny.
+- **Same VM set, different port — different priority:** same `{A,B,family}` both VMs secured (`from-lport` AND `to-lport` PGs present), e.g. `A→B 443 @ prio 1005 allow` vs `A→B 8443 @ prio 1065 drop` — one key, two ports at different priorities. Tests priority arbiter across ports.
+- **Same VM set, different port — same priority:** same `{A,B,family}` both secured, e.g. `A→B 443 @ prio 1050 allow` vs `A→B 9443 @ prio 1050 drop` — same priority tie-break (ovn insertion order / hash) must still pick correct per-port ACL. Proves per-port isolation at equal priority.
+- **Both-VM secured required for above:** both directions have `from-lport` (sender) + `to-lport` (receiver) slices present for that family — otherwise single-sided test. P1 requires both-VM secured; if one VM unsecured, demote to P2.
 - **Override still P1 if same port:** `31500 allow-stateless` (dhcp any) shadowing `1000 drop` on same port — winner proven by removing winner (Saved) and resending. IPv6 is separate key: `ip6` Address_Sets `fe80::` (live `address_set_26ad3f44`) never share `ip4` key.
 
-Score each key `3×distinct_priorities_on_same_port(specific+any) + 2×both_VM_decisive + 1×intra-deny + 1×overlapping AS` → P1 (~120/40), next P2, rest P3. Low-level then expands per key to `family v4/v6 × proto tcp/udp/icmp × port (443/8443/9443 + every tcp.dst in ACLs + 67/68)` both directions but same key tag.
+Score each key `3×distinct_priorities_on_same_port(specific+any) + 2×both_VM_decisive + 2×different-port different-priority(same secured pair) + 2×different-port same-priority(same secured pair) + 1×intra-deny + 1×overlapping AS` → P1 (~120/40), next P2, rest P3. Low-level then expands per key to `family v4/v6 × proto tcp/udp/icmp × port (443/8443/9443 + every tcp.dst in ACLs + 67/68)` both directions but same key tag.
 
 ## 3. Row we record for every flow — copied verbatim from OVN
 
