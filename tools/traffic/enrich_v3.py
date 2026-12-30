@@ -362,26 +362,26 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                     top_pg = sorted_lst[0][5]
                     second_acl = sorted_lst[1][1] if len(sorted_lst) > 1 else None
                     second_pg = sorted_lst[1][5] if len(sorted_lst) > 1 else None
-                    chain_shorts = []
-                    seen = set()
-                    for _, ac2, _, _, _, pg2, sh2, _ in sorted_lst:
-                        sh_str = "/".join(sorted(sh2)) if sh2 else pg2.replace('port_group_', '')[:16]
-                        if sh_str not in seen:
-                            chain_shorts.append(sh_str)
-                            seen.add(sh_str)
-                    # build prio_code chain for label (ss_iso_over_allow style) — user asked 1073>1075 etc must be visible
+                    # build single aligned chain: one entry per distinct prio in verdict order, with policy label
                     prio_chain = []
+                    chain_shorts = []
+                    prio_vals = []
                     seen_prio = set()
                     has_enforce = any((ac2.get('priority') or 0) >= 1045 for _, ac2, _, _, _, _, _, _ in sorted_lst)
-                    for _, ac2, _, _, _, _, _, _ in sorted_lst:
+                    for _, ac2, _, _, _, pg2, sh2, _ in sorted_lst:
                         pr = ac2.get('priority') or 0
-                        # flex/ss can't be together with monitor for same verdict — drop monitor if enforce present
                         if has_enforce and pr < 1045 and pr in (1000,1001,1004,1005):
                             continue
+                        if pr == 0:
+                            continue
                         pc = prio_code(pr)
-                        if pc not in seen_prio:
-                            prio_chain.append(pc)
-                            seen_prio.add(pc)
+                        if pc in seen_prio:
+                            continue
+                        seen_prio.add(pc)
+                        prio_chain.append(pc)
+                        prio_vals.append(pr)
+                        sh_str = "/".join(sorted(sh2)) if sh2 else pg2.replace('port_group_', '')[:16]
+                        chain_shorts.append(sh_str)
                     label_shorts = prio_chain[:3]
                     final_action = top_acl.get('action') or 'unknown'
                     if 'allow' in final_action:
@@ -395,7 +395,7 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                     else:
                         scenario_label = f"{prio_chain[0]}__{final_norm}" if prio_chain else f"__{final_norm}"
                     # keep full policy chain for overriding_chain too + prio list
-                    overriding_chain = " > ".join([f"{s}({prio_code(sorted_lst[idx][1].get('priority'))}={sorted_lst[idx][1].get('priority')})" for idx, s in enumerate(chain_shorts)])
+                    overriding_chain = " > ".join([f"{chain_shorts[i]}({prio_chain[i]}={prio_vals[i]})" for i in range(len(prio_chain))])
                     prio_list_str = " > ".join([f"{prio_code(a.get('priority'))}={a.get('priority')}({tier_of(a.get('priority'))})" for _,a,_,_,_,_,_,_ in sorted_lst])
                     policies_involved = ";".join(sorted({",".join(sorted(s)) for _, _, _, _, _, _, s, _ in sorted_lst if s}))
                     # precompute per-pair policy sets for reason
