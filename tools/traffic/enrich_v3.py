@@ -294,10 +294,7 @@ if out is None:
     out = Path("traffic.enriched.csv")
 out.parent.mkdir(parents=True, exist_ok=True)
 
-cols = ["key","family","src","dst","slice","direction","acl_uuid","priority","priority_tier","priority_code","action","label",
-        "rule_description","match","dest_port","proto","src_ip","dst_ip","vm_src_ips","vm_dst_ips",
-        "scenario_label","allow_deny_reason","nf_reason","simple_reason","reason","connected","both_secured",
-        "p_level","policies_involved","overriding_chain"]
+cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
 all_rows = []
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
@@ -531,13 +528,13 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
-                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, aid[:8] if isinstance(aid, str) else str(aid)[:8], prio, tier_of(prio), prio_code(prio), act, label_orig, rule_desc, m[:500], dest_port, proto_g, sip, dip, vm_src_ips, vm_dst_ips, scenario_label, allow_deny_reason, nf_reason, simple_reason, reason, connected, both_secured, p_level, policies_involved, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
+                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
                         total += 1
                 # simple reasons for the synthetic none rows
                 simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
-                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', '', 0, 'default_drop', 'default_drop', 'drop', 'default', 'NB_Global default drop prio 0 + explicit drop 1045/1001 if no higher allow', '', '', 'ip', sip, dip, vm_src_ips, vm_dst_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none, f"Fallback not-connected: both_secured={both_secured} connected={connected} — no allow matched this {family} slice; packet hits any/none (1 && outport==@PG) then NB_Global default drop prio 0 + explicit drop 1045/1001. 2-place fails closed (deny by default). Must test to prove deny-closed.", connected, both_secured, 'P3', '', '', 0])
-                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', '', 0, 'default_drop', 'default_drop', 'drop', 'default', 'NB_Global default drop mirrored reverse', '', '', 'ip', dip, sip, vm_dst_ips, vm_src_ips, 'default__deny', 'DENY default drop', 'native default deny', simple_none_rev, f"Reverse {b_lsp_name}->{a_lsp_name} {family} none slice — same key {{A,B,{family}}} mirrored; tests bidirectional symmetry.", connected, both_secured, 'P3', '', '', 0])
+                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', 'ip', sip, dip, 'default__deny', simple_none, 'P3', '', 0])
+                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', 'ip', dip, sip, 'default__deny', simple_none_rev, 'P3', '', 0])
     # sort: NF first (P0), then priority descending, then key — user asked NF first + sort by priority
     all_rows.sort(key=lambda r: (0 if r[-1]==1 else 1, -int(r[7]) if str(r[7]).lstrip('-').isdigit() else 9999, r[0]))
     for row in all_rows:
