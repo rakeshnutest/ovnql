@@ -538,7 +538,9 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
-                        label_val = chain_shorts[0] if chain_shorts else ""  # winner's policy label (e.g. ss_global)
+                        # winner's OVN label (ACL.external_ids:security_group_rule or PG name) — user asked OVN, not alias
+                        top_ext = _map_get(top_acl.get('external_ids')) if top_acl.get('external_ids') else {}
+                        label_val = top_ext.get('security_group_rule') or top_ext.get('label') or top_pg
                         multi_card_val = " > ".join(prio_chain)  # full prio chain ss_inter_e > isol_e > app_intra_e
                         all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, multi_card_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
                         total += 1
