@@ -549,6 +549,45 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
                 all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '', 'ip', sip, dip, 'default__deny', simple_none, 'P3', '', 0])
                 all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '', 'ip', dip, sip, 'default__deny', simple_none_rev, 'P3', '', 0])
+    # ---- merge rows with same decision / same priority breaker / same winner label ----
+    # user: udp 9001 + tcp 9001,9002 with same prio breaker + same winner -> one row
+    merged_dict = {}
+    for r in all_rows:
+        # group by everything except dest_port/proto/sip/dip/simple_reason — i.e. same winner decides same way
+        gk = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[15], r[17], r[18])
+        if gk not in merged_dict:
+            merged_dict[gk] = {'row': r[:], 'ports': set(), 'protos': set(), 'sips': set(), 'dips': set()}
+        if r[11]:
+            merged_dict[gk]['ports'].add(str(r[11]))
+        if r[12]:
+            merged_dict[gk]['protos'].add(str(r[12]))
+        if r[13]:
+            merged_dict[gk]['sips'].add(str(r[13]))
+        if r[14]:
+            merged_dict[gk]['dips'].add(str(r[14]))
+    new_rows = []
+    for gk, v in merged_dict.items():
+        nr = v['row']
+        if v['ports']:
+            # sort numeric ports
+            try:
+                nr[11] = ",".join(sorted(v['ports'], key=lambda x: int(x) if x.isdigit() else x))
+            except:
+                nr[11] = ",".join(sorted(v['ports']))
+        if v['protos']:
+            nr[12] = ",".join(sorted(v['protos']))
+        # update simple_reason to reflect merged ports/protos
+        if len(v['ports']) > 1 or len(v['protos']) > 1:
+            # replace port/proto fragment in simple_reason with merged list
+            ports_str = nr[11] or "any"
+            protos_str = nr[12].upper() if nr[12] else "IP"
+            # keep original reason but prefix merged note
+            nr[16] = nr[16].replace(f"on {nr[12].upper() if len(v['protos'])==1 else ''} port", f"on {protos_str} ports {ports_str} (merged)")
+            if "ports" not in nr[16].lower():
+                nr[16] = f"[Merged {len(v['ports'])} ports {ports_str} / {protos_str}] " + nr[16]
+        new_rows.append(nr)
+    all_rows = new_rows
+    total = len(all_rows)
     # sort: NF first (P0), then priority descending, then key — user asked NF first + sort by priority
     all_rows.sort(key=lambda r: (0 if r[-1]==1 else 1, -int(r[7]) if str(r[7]).lstrip('-').isdigit() else 9999, r[0]))
     for row in all_rows:
