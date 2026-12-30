@@ -294,7 +294,7 @@ if out is None:
     out = Path("traffic.enriched.csv")
 out.parent.mkdir(parents=True, exist_ok=True)
 
-cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","label","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
+cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","multi_card","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
 all_rows = []
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
