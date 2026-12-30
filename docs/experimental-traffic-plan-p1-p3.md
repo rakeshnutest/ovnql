@@ -1,6 +1,24 @@
 # Experimental: Bug-Weighted Traffic Plan — P0 NF → P1/P2 Risk → P3 Simple (a1↔b1)
 
-> Branch `experimental` only. All P-levels derived from **live OVN NB/SB** (never from traffic.csv assumptions). Every chosen flow copies verbatim: label, rule description, priority, source, dest, port, allow/deny reason. File order preserved inside each level; totals remain 1,861/390.
+> Branch `experimental` only. **Everything derived from live OVN NB/SB** — P0, P1, P2, P3 all from `ACL/PG/AS/NB_Global/SB Chassis`, never from traffic.csv. Every flow copies verbatim: label, rule description, priority, source, dest, port, allow/deny reason.
+
+## Key (unordered, family-split) — the only index for all traffic
+
+```
+key = (frozenset({vmA, vmB}), family)   # family = ip4 | ip6  →  {[A→B, B→A]}v4 and {[A→B, B→A]}v6 are different keys
+```
+
+| key example | ordered slices inside same key (OVN match) | how derived from OVN | what we test |
+|---|---|---|---|
+| `{vmA,vmB} ip4` | `vmA→vmB` specific `inport==@PG(vmA) && ip4.dst==$AS(vmB)` + `outport==@PG(vmB) && ip4.src==$AS(vmA)` | `PG(A).acls ∪ PG(B).acls` filtered `ip4` | specific allow vs deny |
+| same key | `vmA→any` `inport==@PG(vmA) && ip4` (no dst filter, live `1 && outport==@PG`) | `match` has no `ip.dst` | any covers vmB |
+| same key | `any→vmB` `outport==@PG(vmB)` (no src filter) | `match` has no `ip.src` | any source to vmB |
+| same key | `vmA→none` / `none→vmB` | no allow in above => `NB_Global default drop` + explicit `drop prio 1001/1045` | default deny |
+| same key mirrored | `vmB→vmA`, `vmB→any`, `any→vmA`, `vmB→none` | same swapped | reverse direction |
+| `{vmA,vmB} ip6` | same 6 slices but `ip6` + `fe80::` AS (`address_set_26ad3f44`) | `AS` with `fe80::` vs `10.35.136.x` split | IPv6 separate key, never merged with v4 |
+| `{vmA,vmC} ip4` | different unordered pair → different key | different `PG` membership | no cross-key mixing |
+
+Source→any, source→none, dest→any, dest→none are **not new keys** — they are slices inside the same `{A,B,family}`. `traffic.csv` is only validation baseline (730 distinct), never used to build keys.
 
 ## 0. Why this split (all from OVN)
 
