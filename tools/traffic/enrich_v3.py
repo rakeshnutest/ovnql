@@ -538,7 +538,7 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
                         if len(chain_shorts) > 1 and len(distinct_ports) > 1:
                             p_level = 'P1'
-                        label_val = " > ".join(prio_chain)
+                        label_val = prio_code(top_acl.get('priority'))  # winner's code
                         all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
                         total += 1
                 # simple reasons for the synthetic none rows
