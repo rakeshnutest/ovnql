@@ -27,3 +27,4 @@ snapshot*.json.gz
 !ovnql/data/cadmus_*.json.gz
 !ovnql/data/demo.json.gz
 !ovnql/data/demo_idf.json
+tools/traffic/enrich_v2.py
