@@ -209,13 +209,37 @@ def _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid):
                         rows.append({'pc':pc_vip,'pc_ip':pc_ip,'policy':pol_disp,'policy_uuid':pol_uuid,'router':lr_name or '(no-router)','router_uuid':_parse_uuid(lr.get('_uuid')) if lr else '','lrp':lrp_disp,'switch':sw,'host':hostname,'chassis':chassis_id,'tunnel_ip':tunnel_ip,'vm':vm_name if isinstance(vm_name,str) else str(vm_name)[:48],'port':port_name,'pg':pg_name,'acls_on_pg':acl_cnt,'peer':peer})
     return rows, chassis_by_name, chassis_by_hostname, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts, switch_to_hostnames
 
-@handler(arg('--log-dir', dest='log_dir', metavar='DIR', help='log dir'), arg('--tree', dest='tree', action='store_true', help='also print PC→policy→router→switch→host→VM→port tree with counts'))
-def hierarchy(ctx,a):
+def _load_nb_sb(ctx):
     snap={}
     try: snap=json.loads(gzip.open('/tmp/live.snap','rt').read())
     except: pass
     nb=snap.get('nb',{}).get('rows',{}) if isinstance(snap.get('nb'), dict) else snap.get('nb',{})
     sb=snap.get('sb',{}).get('rows',{}) if isinstance(snap.get('sb'), dict) else {}
+    if nb or sb: return nb, sb
+    # live engine fallback (no snapshot file)
+    eng=getattr(ctx,'engine',None)
+    if eng and hasattr(eng,'fetch'):
+        try:
+            need=[('ovn_nb','Logical_Switch'),('ovn_nb','Logical_Switch_Port'),('ovn_nb','Logical_Router'),('ovn_nb','Logical_Router_Port'),('ovn_nb','Port_Group'),('ovn_nb','ACL'),('ovn_nb','Address_Set'),('ovn_nb','NAT'),('ovn_nb','Load_Balancer'),('ovn_nb','HA_Chassis_Group'),('ovn_nb','DNS'),('ovn_nb','DHCP_Options'),('ovn_nb','QoS'),('ovn_nb','Gateway_Chassis')]
+            data=eng.fetch(need)
+            nb2={}
+            for (db,tbl), rows in data.items():
+                if db=='ovn_nb': nb2[tbl]=rows
+            # SB
+            try:
+                sb_need=[('ovn_sb','Chassis'),('ovn_sb','Encap'),('ovn_sb','Port_Binding'),('ovn_sb','Datapath_Binding'),('ovn_sb','FDB'),('ovn_sb','MAC_Binding')]
+                sb_data=eng.fetch(sb_need)
+                sb2={}
+                for (db,tbl), rows in sb_data.items():
+                    if db=='ovn_sb': sb2[tbl]=rows
+                return nb2, sb2
+            except: return nb2, sb
+        except: pass
+    return nb, sb
+
+@handler(arg('--log-dir', dest='log_dir', metavar='DIR', help='log dir'), arg('--tree', dest='tree', action='store_true', help='also print PC→policy→router→switch→host→VM→port tree with counts'))
+def hierarchy(ctx,a):
+    nb, sb = _load_nb_sb(ctx)
     idf={}
     try:
         from ..idf import IdfSource
@@ -223,27 +247,20 @@ def hierarchy(ctx,a):
         snap_idf=_snapshot_idf_data(ctx.opts, ctx.engine) if hasattr(ctx,'opts') and ctx.opts else None
         idf=IdfSource(snapshot_data=snap_idf).load() if snap_idf else IdfSource().load()
     except: idf={}
-    # PG/ACL index
+    # PG/ACL index — handle both OVSDB set/uuid and plain engine list (share code with rulecount)
     pg_map={}
     pg_acls={}
     for pg in (nb.get('Port_Group') or []):
         name=pg.get('name')
         if name: pg_map[name]=pg
-        raw=pg.get('acls'); acls=[]
-        if isinstance(raw, list) and len(raw)==2 and raw[0]=='set':
-            for it in raw[1]:
-                if isinstance(it, list) and it[0]=='uuid': acls.append(it[1])
-        elif isinstance(raw, list) and len(raw)==2 and raw[0]=='uuid': acls=[raw[1]]
+        acls=_parse_uuid_set(pg.get('acls'))
         if name: pg_acls[name]=acls
     acl_by_uuid={_parse_uuid(ac.get('_uuid')):ac for ac in (nb.get('ACL') or []) if _parse_uuid(ac.get('_uuid'))}
     pc_vip=os.environ.get('OVNQL_PC_VIP','10.35.138.217')
     pc_ip=os.environ.get('OVNQL_PC_IP','10.35.138.216')
-    rows, chassis_by_name, chassis_by_hostname, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts, switch_to_hostnames = _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid)
-    # also get hostname-indexed chassis for tunnel lookup
-    chassis_by_hostname={}
-    for k,v in chassis_by_name.items():
-        hn=v.get('hostname')
-        if hn: chassis_by_hostname[hn]=v
+    rows, chassis_by_name, chassis_by_hostname2, lr_to_switches, lr_by_name, lrp_by_uuid, switch_to_hosts, switch_to_hostnames = _build_tree(pc_vip, pc_ip, nb, sb, idf, pg_map, pg_acls, acl_by_uuid)
+    # chassis_by_hostname already built inside _build_tree; keep it
+    chassis_by_hostname=chassis_by_hostname2
     sw_l2={}
     # Build helper maps for L2 if not already
     _lsp_by_uuid={}
@@ -457,11 +474,7 @@ def hierarchy(ctx,a):
 @handler(arg('--log-dir', dest='log_dir', metavar='DIR', help='log dir'))
 def rulecount(ctx,a):
     """show rulecount — distinct-union counts per hierarchy level (overall ACLs/L2/L3 2× + breakdown)."""
-    snap={}
-    try: snap=json.loads(gzip.open('/tmp/live.snap','rt').read())
-    except: pass
-    nb=snap.get('nb',{}).get('rows',{}) if isinstance(snap.get('nb'), dict) else snap.get('nb',{})
-    sb=snap.get('sb',{}).get('rows',{}) if isinstance(snap.get('sb'), dict) else {}
+    nb, sb = _load_nb_sb(ctx)
     idf={}
     try:
         from ..idf import IdfSource
@@ -473,11 +486,7 @@ def rulecount(ctx,a):
     for pg in (nb.get('Port_Group') or []):
         name=pg.get('name')
         if name: pg_map[name]=pg
-        raw=pg.get('acls'); acls=[]
-        if isinstance(raw, list) and len(raw)==2 and raw[0]=='set':
-            for it in raw[1]:
-                if isinstance(it, list) and it[0]=='uuid': acls.append(it[1])
-        elif isinstance(raw, list) and len(raw)==2 and raw[0]=='uuid': acls=[raw[1]]
+        acls=_parse_uuid_set(pg.get('acls'))
         if name: pg_acls[name]=acls
     acl_by_uuid={_parse_uuid(ac.get('_uuid')):ac for ac in (nb.get('ACL') or []) if _parse_uuid(ac.get('_uuid'))}
     pc_vip=os.environ.get('OVNQL_PC_VIP','10.35.138.217')
