@@ -347,7 +347,7 @@ if out is None:
 out.parent.mkdir(parents=True, exist_ok=True)
 
 cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","label","multi_card","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain",
-        "rank","pair_heat","traffic_prio","verdict","send_order"]
+        "combo","action_chain","top_action","rank","pair_heat","traffic_prio","verdict","send_order"]
 all_rows = []
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
@@ -657,21 +657,62 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         multi_card_val = " > ".join(prio_chain)  # full prio chain ss_inter_e > isol_e > app_intra_e
                         rank_val = rank_of(prio)
                         verdict_val = 'DENY' if 'drop' in (act or '').lower() or 'deny' in final_norm.lower() else 'ALLOW' if 'allow' in (act or '').lower() or final_norm=='allow' else final_norm.upper()
+                        # combo taxonomy for shortlisting: allow_before_deny / only_allow / only_deny etc.
+                        # build distinct by priority (not every ACL duplicate) for readable chain
+                        prio_to_action = {}
+                        for _, a2, _, _, _, _, _, _ in sorted_lst:
+                            pr = a2.get('priority') or 0
+                            if pr not in prio_to_action:
+                                av = a2.get('action') or ''
+                                prio_to_action[pr] = 'ALLOW' if 'allow' in av.lower() else 'DENY'
+                        # order by priority desc (same as sorted_lst priority order)
+                        seen_pr = set()
+                        actions_chain = []
+                        for pr in sorted(prio_to_action.keys(), reverse=True):
+                            if pr not in seen_pr:
+                                seen_pr.add(pr)
+                                actions_chain.append(prio_to_action[pr])
+                        action_chain_val = '>'.join(actions_chain) if actions_chain else verdict_val
+                        top_action_val = actions_chain[0] if actions_chain else verdict_val
+                        has_allow = 'ALLOW' in actions_chain
+                        has_deny = 'DENY' in actions_chain
+                        if len(actions_chain) == 1:
+                            combo_val = 'only_allow' if has_allow else 'only_deny'
+                        else:
+                            if top_action_val == 'ALLOW' and has_deny:
+                                combo_val = 'allow_over_deny'
+                            elif top_action_val == 'DENY' and has_allow:
+                                combo_val = 'deny_over_allow'
+                            elif all(a == 'ALLOW' for a in actions_chain):
+                                combo_val = 'allow_over_allow'
+                            elif all(a == 'DENY' for a in actions_chain):
+                                combo_val = 'deny_over_deny'
+                            else:
+                                combo_val = 'mixed'
+                            # 3-way specific requested by user: allow before deny allow etc.
+                            if actions_chain == ['ALLOW','DENY','ALLOW']:
+                                combo_val = 'allow_before_deny_allow'
+                            elif actions_chain == ['DENY','ALLOW','DENY']:
+                                combo_val = 'deny_before_allow_deny'
+                            elif actions_chain == ['ALLOW','ALLOW','DENY']:
+                                combo_val = 'allow_allow_before_deny'
+                            elif actions_chain == ['DENY','DENY','ALLOW']:
+                                combo_val = 'deny_deny_before_allow'
                         # for shortlisting: traffic_prio placeholder, will be ranked globally after sort
-                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, multi_card_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, rank_val, pair_heat, '', verdict_val, '', 0 if not is_nf else 1])
+                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, multi_card_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, combo_val, action_chain_val, top_action_val, rank_val, pair_heat, '', verdict_val, '', 0 if not is_nf else 1])
                         total += 1
                 # simple reasons for the synthetic none rows
                 simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
-                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', sip, dip, 'default__deny', simple_none, 'P3-default', '', -1, pair_heat, '', 'DENY', '', 0])
-                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', dip, sip, 'default__deny', simple_none_rev, 'P3-default', '', -1, pair_heat, '', 'DENY', '', 0])
+                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', sip, dip, 'default__deny', simple_none, 'P3-default', '', 'only_deny', 'DENY', 'DENY', -1, pair_heat, '', 'DENY', '', 0])
+                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', dip, sip, 'default__deny', simple_none_rev, 'P3-default', '', 'only_deny', 'DENY', 'DENY', -1, pair_heat, '', 'DENY', '', 0])
     # ---- merge rows with same decision / same priority breaker / same winner label ----
     # user: udp 9001 + tcp 9001,9002 with same prio breaker + same winner -> one row
     merged_dict = {}
     for r in all_rows:
         # group by everything except dest_port/proto/sip/dip/simple_reason — i.e. same winner decides same way
-        # include rank/pair_heat/verdict for shortlisting but not in merge key beyond p_level+priority
-        gk = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[15], r[17], r[18], r[19], r[22])
+        # include combo/action_chain/top_action/rank/pair_heat/verdict for shortlisting but not in merge key beyond p_level+priority
+        gk = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[15], r[17], r[18], r[19], r[20], r[21], r[22], r[25])
         if gk not in merged_dict:
             merged_dict[gk] = {'row': r[:], 'ports': set(), 'protos': set(), 'sips': set(), 'dips': set()}
         if r[11]:
@@ -711,27 +752,28 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
     def _sort_key(r):
         plev = r[17]  # p_level
         w = P_WEIGHT.get(plev, 5)
-        rank = r[19] if isinstance(r[19], int) else -1
-        heat = r[20] if isinstance(r[20], int) else 0
-        verdict_order = 0 if r[22] == 'DENY' else 1  # DENY first for 60% coverage proof
+        rank = r[22] if isinstance(r[22], int) else -1
+        heat = r[23] if isinstance(r[23], int) else 0
+        verdict_order = 0 if r[25] == 'DENY' else 1  # DENY first for 60% coverage proof
         prio = r[6] if isinstance(r[6], int) else 0
-        is_nf = r[24] if len(r) > 24 else 0
+        is_nf = r[27] if len(r) > 27 else 0
         # NF first within same weight already via P0, but also boost
         return (-w, -is_nf, -rank, -heat, verdict_order, -prio, r[0])
     all_rows.sort(key=_sort_key)
     # assign traffic_prio (1..N) and send_order for shortlisting while sending traffic
     for idx, r in enumerate(all_rows):
-        r[21] = idx + 1  # traffic_prio 1 = send first (hottest bug-weighted)
-        r[23] = idx + 1  # send_order same as traffic_prio
+        r[24] = idx + 1  # traffic_prio 1 = send first (hottest bug-weighted)
+        r[26] = idx + 1  # send_order same as traffic_prio
         # also fill traffic_prio string for readability: P1-0001 etc.
         # keep numeric for filtering
     for row in all_rows:
         # drop internal NF flag at -1 position before write (keep rank..send_order)
         w.writerow(row[:-1])
-    # summary for shortlisting: counts per P-level and verdict
+    # summary for shortlisting: counts per P-level/verdict/combo
     from collections import Counter
     cnt_plev = Counter(r[17] for r in all_rows)
-    cnt_verdict = Counter(r[22] for r in all_rows)
-    cnt_rank = Counter(r[19] for r in all_rows)
-    print(f"wrote {out} total rows {total} sorted bug-weighted P0>P1>P2>P3 DENY-first pair_heat {dict(cnt_plev)} {dict(cnt_verdict)} rank_top {cnt_rank.most_common(5)} traffic_prio 1..{total}", file=sys.stderr)
+    cnt_verdict = Counter(r[25] for r in all_rows)
+    cnt_combo = Counter(r[19] for r in all_rows)
+    cnt_rank = Counter(r[22] for r in all_rows)
+    print(f"wrote {out} total rows {total} sorted bug-weighted P0>P1>P2>P3 DENY-first pair_heat {dict(cnt_plev)} {dict(cnt_verdict)} combo {dict(cnt_combo)} rank_top {cnt_rank.most_common(5)} traffic_prio 1..{total}", file=sys.stderr)
 
