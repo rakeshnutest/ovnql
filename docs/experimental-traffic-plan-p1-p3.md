@@ -33,17 +33,31 @@ Overall before PC — Policy 33 | overall ACLs 1567 (PGs 121 rules 666 AS 536) |
 
 **Why hottest first:** bugs correlate with rule count — more ACLs ⇒ more tier/priority overlaps ⇒ more shadowing; host-local maximizes counter proof.
 
-## 2. Derive P1/P2 entirely from OVN (not traffic.csv text)
+## 2. Derive P1/P2 entirely from OVN — unordered key with any/none
 
-For each `Port_Group` that contains `a1` or `b1` (via `Logical_Switch_Port → Port_Group.ports`):
+**Key** per your ask:
 
-- Fetch `Port_Group.acls` → `ACL { _uuid, priority, direction (to-lport/from-lport), match, action (allow-related/drop), external_ids:{policy, rule, label, tier}, network_function_group }`.
-- Parse `ACL.match` for `tcp.dst==443|8443|9443`, `udp.dst==…`, `icmp`, `ip4.src/dst == $Address_Set`, `inport==@PG`, `outport==@PG`.
-- **Same-port multi-priority (P1 signal):** for fixed `a1→b1, port=443, proto=tcp`, collect all ACLs in `PG(a1 outbound) ∪ PG(b1 inbound)` whose `match` overlaps that 5-tuple (same `port` + `family` + `proto`). If `|{ priority }| ≥2` with differing `action` or `tier`, mark P1. We prove which `priority` won via `ovn-trace → stage-hint (first8 ACL UUID) → Logical_Flow cookie → ovs-ofctl delta`.
-- **Both-VM interplay (P1 signal):** collect `direction=from-lport` ACLs (sender must ALLOW) **and** `direction=to-lport` ACLs (receiver must ALLOW). If both sets non-empty for the same flow, P1 requires bidirectional AND test (`a1→b1` and `b1→a1` on same port).
-- **Override still P1 if same port:** `W1+W2` where higher-tier ACL (e.g. `priority 31500 allow-stateless DHCP` vs `priority 1000 drop`) shadows lower on **same port** — winner proven by removing winner (`Saved`/de-quarantine) and resending.
+```
+key = frozenset({src_lsp, dst_lsp})   # {[src->dst, dst->src]} one key
+key.value = {
+  "src->dst": specific ACLs where inport==@PG(src) (from-lport, ls_in_acl on sender HV)
+              + outport==@PG(dst) (to-lport, ls_out_acl on receiver HV) with ip.dst/src==$AS(other)
+  "src->any":  inport==@PG(src) with NO dst filter  (live: `1 && outport==@PG` / `inport==@PG && ip4`)  — any destination, B is an instance
+              + outport==@PG(dst) with NO src filter — any source to B
+  "src->none": no allow in src->dst nor src->any => NB_Global default drop (ct_commit_acl_drop) + explicit drop 1001/1045
+  "dst->src", "dst->any", "dst->none" — mirrored
+}
+# source->any, source->none, dest->any, dest->none are slices INSIDE the same {A,B} key, not separate keys.
+```
 
-Score each `Logical_Switch_Port` pair by `score = 3×distinct_priorities_on_same_port + 2×both_VM_decisive + 1×intra-deny_in_PG + 1×Address_Set overlapping category`. Top score = **P1** (~120 flows/40 setups), next = **P2**.
+For each `Port_Group` containing `a1` or `b1`:
+
+- Fetch `PG.acls → ACL {_uuid, priority, direction, match, action, external_ids:{label,tier}, network_function_group}`. Parse `match` for `tcp.dst/udp.dst`, `icmp/icmp6`, `ip4/6.src/dst==$AS`, `inport==@PG / outport==@PG`. `1 && outport==@PG` = any slice.
+- **Same-port multi-priority (P1):** for fixed `A→B port 443`, collect ACLs in `PG(A)out ∪ PG(B)in` overlapping that 5-tuple across `specific + any` slices. If `|{priority}|>=2` with differing `action` (live PG `port_group_00ced450 nACL 12 prios [1004,1005,1064,1065]`), mark P1. Prove via `ovn-trace --ct=new → stage-hint first8(ACL) → LF cookie → ovs-ofctl br-int delta` on sender HV `ls_in_acl` vs receiver HV `ls_out_acl` (SB Chassis+Encap).
+- **Both-VM interplay:** need `from-lport` slice AND `to-lport` slice non-empty for same flow → test `A→B` and `B→A` on same port; either side can deny.
+- **Override still P1 if same port:** `31500 allow-stateless` (dhcp any) shadowing `1000 drop` on same port — winner proven by removing winner (Saved) and resending. IPv6 duplicated: same key with `ip6` + `fe80::` Address_Sets (live `address_set_26ad3f44`).
+
+Score each key `3×distinct_priorities_on_same_port(specific+any) + 2×both_VM_decisive + 1×intra-deny + 1×overlapping AS` → P1 (~120/40), next P2, rest P3. Low-level then expands per key to `family v4/v6 × proto tcp/udp/icmp × port (443/8443/9443 + every tcp.dst in ACLs + 67/68)` both directions but same key tag.
 
 ## 3. Row we record for every flow — copied verbatim from OVN
 
