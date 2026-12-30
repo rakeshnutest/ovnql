@@ -2183,12 +2183,18 @@ def rule(ctx, a):
                 if _k not in _norm_to_uid:
                     _norm_to_uid[_k]=_uid
             _extra_ids = set(_norm_to_uid.values())
-            # filter system
+            # filter system + mode-aware (monitor-only must not see enforce 1045/1050 as extra)
             _extra_real = []
+            _is_monitor_only = bool(getattr(a, "monitor_only", False))
+            _is_enforce_only = bool(getattr(a, "enforce_only", False))
+            _monitor_prios = {1000, 1001, 1004, 1005}
             for _uid in _extra_ids:
                 _ac = _uuid_to_acl.get(_uid)
                 if not _ac: continue
-                if _ac.get("priority") in _system_prios: continue
+                _p = _ac.get("priority")
+                if _p in _system_prios: continue
+                if _is_monitor_only and _p not in _monitor_prios: continue
+                if _is_enforce_only and _p in _monitor_prios: continue
                 _extra_real.append(_ac)
             if _extra_real:
                 _extra_debug_pgs += 1

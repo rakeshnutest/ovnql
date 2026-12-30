@@ -1,0 +1,24 @@
+{
+  "file": "traffic.csv",
+  "rows": 1861,
+  "setups": 390,
+  "waves": {
+    "P0": {"setups": 35, "flows": 143, "deny": 85, "allow": 58, "record_only": 2, "note": "spec 85 DENY 56 ALLOW +2 record = 58 ALLOW in file"},
+    "W0": {"setups": 56, "flows": 66, "deny": 31, "allow": 35},
+    "W1+W2": {"setups": 40, "flows": 96, "deny": 58, "allow": 38, "split": {"W1": {"setups": 30, "flows": 72}, "W2": {"setups": 10, "flows": 24}}},
+    "W3": {"setups": 25, "flows": 109, "deny": 65, "allow": 44},
+    "W4": {"setups": 204, "flows": 547, "deny": 328, "allow": 219},
+    "W5": {"setups": 30, "flows": 900, "deny": 540, "allow": 360, "seed": "1"}
+  },
+  "totals": {"deny": 1107, "allow": 754, "pass_fail": 1859, "record_only": 2},
+  "distinct_baseline": 730,
+  "columns": ["flow_id","wave","setup_id","scenario","policies","same_group","send_from","send_to","family","protocol","port","connections","command","expected","decided_by","deny_reason","blocked_by","sender_side","receiver_side","traffic_class","depends_on_assumption","nf_should_see","nf_state","score","note","seed"],
+  "enums": {
+    "wave": ["P0","W0","W1","W2","W3","W4","W5"],
+    "expected": ["ALLOW","DENY"],
+    "score": ["pass/fail","record only"],
+    "nf_state": ["up","nf2","close","open","block","vtap","tapoff",""],
+    "nf_should_see": ["no","both ways","both ways, nf2","copy only","enters, does not leave","record"]
+  },
+  "checks": "SHA256 on next commit; file order is canonical — 1861 rows, 390 setup_id, do not reorder/drop/invent"
+}
