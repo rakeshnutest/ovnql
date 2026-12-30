@@ -38,16 +38,17 @@ Overall before PC — Policy 33 | overall ACLs 1567 (PGs 121 rules 666 AS 536) |
 **Key** per your ask:
 
 ```
-key = frozenset({src_lsp, dst_lsp})   # {[src->dst, dst->src]} one key
+key = (frozenset({src_lsp, dst_lsp}), family)   # family = ip4 OR ip6 — IPv6 is separate key per your ask
+# e.g. key {A,B,ip4} = {[A->B, B->A] v4}, key {A,B,ip6} = {[A->B, B->A] v6} — never merged
 key.value = {
   "src->dst": specific ACLs where inport==@PG(src) (from-lport, ls_in_acl on sender HV)
-              + outport==@PG(dst) (to-lport, ls_out_acl on receiver HV) with ip.dst/src==$AS(other)
-  "src->any":  inport==@PG(src) with NO dst filter  (live: `1 && outport==@PG` / `inport==@PG && ip4`)  — any destination, B is an instance
+              + outport==@PG(dst) (to-lport, ls_out_acl on receiver HV) with ip.dst/src==$AS(other) matching family (ip4 vs ip6)
+  "src->any":  inport==@PG(src) with NO dst filter  (live: `1 && outport==@PG` / `inport==@PG && ip4/ip6`) — any destination, B is an instance; split by family
               + outport==@PG(dst) with NO src filter — any source to B
-  "src->none": no allow in src->dst nor src->any => NB_Global default drop (ct_commit_acl_drop) + explicit drop 1001/1045
+  "src->none": no allow in src->dst nor src->any for that family => NB_Global default drop + explicit drop 1001/1045 for that family
   "dst->src", "dst->any", "dst->none" — mirrored
 }
-# source->any, source->none, dest->any, dest->none are slices INSIDE the same {A,B} key, not separate keys.
+# source->any/none + dest->any/none are slices INSIDE same {A,B,family} key; IPv6 is a different key (live ip6 AS fe80:: in address_set_26ad3f44 vs ip4 AS 10.35.136.x).
 ```
 
 For each `Port_Group` containing `a1` or `b1`:
@@ -55,7 +56,7 @@ For each `Port_Group` containing `a1` or `b1`:
 - Fetch `PG.acls → ACL {_uuid, priority, direction, match, action, external_ids:{label,tier}, network_function_group}`. Parse `match` for `tcp.dst/udp.dst`, `icmp/icmp6`, `ip4/6.src/dst==$AS`, `inport==@PG / outport==@PG`. `1 && outport==@PG` = any slice.
 - **Same-port multi-priority (P1):** for fixed `A→B port 443`, collect ACLs in `PG(A)out ∪ PG(B)in` overlapping that 5-tuple across `specific + any` slices. If `|{priority}|>=2` with differing `action` (live PG `port_group_00ced450 nACL 12 prios [1004,1005,1064,1065]`), mark P1. Prove via `ovn-trace --ct=new → stage-hint first8(ACL) → LF cookie → ovs-ofctl br-int delta` on sender HV `ls_in_acl` vs receiver HV `ls_out_acl` (SB Chassis+Encap).
 - **Both-VM interplay:** need `from-lport` slice AND `to-lport` slice non-empty for same flow → test `A→B` and `B→A` on same port; either side can deny.
-- **Override still P1 if same port:** `31500 allow-stateless` (dhcp any) shadowing `1000 drop` on same port — winner proven by removing winner (Saved) and resending. IPv6 duplicated: same key with `ip6` + `fe80::` Address_Sets (live `address_set_26ad3f44`).
+- **Override still P1 if same port:** `31500 allow-stateless` (dhcp any) shadowing `1000 drop` on same port — winner proven by removing winner (Saved) and resending. IPv6 is separate key: `ip6` Address_Sets `fe80::` (live `address_set_26ad3f44`) never share `ip4` key.
 
 Score each key `3×distinct_priorities_on_same_port(specific+any) + 2×both_VM_decisive + 1×intra-deny + 1×overlapping AS` → P1 (~120/40), next P2, rest P3. Low-level then expands per key to `family v4/v6 × proto tcp/udp/icmp × port (443/8443/9443 + every tcp.dst in ACLs + 67/68)` both directions but same key tag.
 
