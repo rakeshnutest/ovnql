@@ -110,14 +110,16 @@ vs same-port DENY: priority=1000 drop on dst-in
 
 Every report line cites `acl_uuid` + `acl_priority` + `match` so counter check is unambiguous.
 
-## 4. Levels mapped to OVN (not to traffic.csv waves)
+## 4. Levels mapped to OVN (all derived — not traffic.csv)
 
-- **P0 NF** — 35 setups/143 flows: `ACL.network_function_group != null` on 443, port 2 without NF, 9443 no ACL. Mode `inline/vTap`, `fail-close/open`, `nf1→nf2` HA, MTU 100 MB.
-- **P1** — Same-port multi-priority + both-VM (~120 flows, ~40 setups): live-confirmed ≥2 priorities on `a1→b1:443` (e.g. `priorities {1005,1050,1065,31500}` on hottest PG `port_group_00ced450… nACL 12`). Both PGs contribute. Includes `QS/QF/Iso over redirect` + `same-port redirect` where same port sees ALLOW vs DENY.
-- **P2** — Interplay without same-port clash (~300 flows): `W1+W2 override` where winner at different port/tier, `W3 complement`, `W4 Saved/Monitor/Enforce` state transitions.
-- **P3** — Straight-through (~1,300 flows): single ACL decides, single direction.
+All levels from same `{A,B,family} ip4/ip6` keys — no wave assumption:
 
-Totals stay `1,861/390`; we only **reorder P0→P1→P2→P3** and tag `p_level + why_P1="same-port priorities {…} + both-VM {from-lport 1050 + to-lport 1001} + label …"` derived from OVN.
+- **P0 NF** — from OVN: `ACL.network_function_group != null` on 443 in `PG(A)∪PG(B)` + port 2 no NF + 9443 no ACL; `mode inline/vTap`, `fail-close/open`, `nf1→nf2` HA, MTU. Every row label/priority copied from `ACL.match`.
+- **P1** — **Bug surface** from OVN: same `{A,B,family}` **both-VMs-secured** (`from-lport` + `to-lport` present) where `|{priority}|>=2` at same port OR same VMs different port @ different priority OR same VMs different port @ same priority. **ACL checked at 2 places** (`ls_in_acl` sender HV + `ls_out_acl` receiver HV). Split `connected` (share policy: `PG(A)∩PG(B)≠∅` or `match $AS(other)`) vs `not-connected` (never same policy: `PG` disjoint) — both from `PG.ports` + `AS`.
+- **P2** — **Remaining overriding/complementing** from OVN: same keys where P1 not hit — different port/tier shadowing, `Saved/Monitor/Enforce` state, but still `specific+any+none` slices. Still derived from `PG.acls` + `Address_Set`.
+- **P3** — **Straight-through** from OVN: single ACL (single priority, single direction) per `{A,B,family,port}` with no `|{priority}|>=2` and no 2-place AND conflict. Still OVN `match` proven.
+
+Totals stay `1,861/390` only as validation count; we reorder `P0→P1→P2→P3` and tag `p_level + why_P1="same-port … / different-port … / connected …"` all from OVN.
 
 ## 5. Execution (OVN-proven)
 
