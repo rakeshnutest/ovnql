@@ -3,11 +3,23 @@
 with elaborate why: which policies involved, what without overriding, what changed with it.
 Label grammar: <high>_overriding_<second>__<final> e.g. quarant_overriding_app__allow, isol_overriding_app__deny
 """
+import argparse
 import csv
 import re
 import sys
 from pathlib import Path
 from collections import defaultdict
+
+# CLI for exhaustive vs hottest subset
+_parser = argparse.ArgumentParser(add_help=False)
+_parser.add_argument('--all', action='store_true', help='generate all VM pairs')
+_parser.add_argument('--top', type=int, default=None, help='top N hottest VMs by ACL count')
+_parser.add_argument('--limit-pairs', type=int, default=None, help='cap pairs for testing')
+_args, _unknown = _parser.parse_known_args()
+# default: --all unless top specified; for backward compat if neither, generate all per user request
+_GENERATE_ALL = _args.all or (_args.top is None)
+_TOP_N = _args.top
+_LIMIT_PAIRS = _args.limit_pairs
 
 # ------------------------------------------------------------------ adaptive imports (PC vs local layout)
 def get_engine():
@@ -117,6 +129,18 @@ def prio_code(prio):
     try: return PRIO_TO_CODE.get(int(prio), f"p{int(prio)}")
     except: return str(prio)
 
+# rank lookup for shortlisting (14 sys .. 0 monitor)
+PRIO_TO_RANK = {}
+for _rank, _label, _prios in RANK_TABLE:
+    for _p in _prios:
+        PRIO_TO_RANK[_p] = _rank
+def rank_of(prio):
+    try: return PRIO_TO_RANK.get(int(prio), -1)
+    except: return -1
+
+# P-level weights for bug-weighted send order: P0 NF 100 > P1 same-port multi-prio 90 > P2 cross-port override 80 > P3 single 10 > default_drop 0
+P_WEIGHT = {"P0": 100, "P1": 90, "P2": 80, "P3": 10, "P3-default": 0}
+
 def short_name(long_name: str) -> str:
     ln = (long_name or '').lower()
     if 'quarantine' in ln:
@@ -200,14 +224,30 @@ for l in vm_lsps:
     name = l.get('name')
     cnt = sum(len(pg_acls.get(pg, [])) for pg in port_to_pgs.get(name, []))
     lsp_acl_count[name] = cnt
-top_names = sorted(lsp_acl_count.items(), key=lambda x: -x[1])[:4]
+# select which LSPs to generate: --all or --top N
+if _GENERATE_ALL and _TOP_N is None:
+    # all VM LSPs sorted hottest first for deterministic pair order + shortlisting
+    sorted_all = sorted(lsp_acl_count.items(), key=lambda x: -x[1])
+    top_names = sorted_all
+    print(f"mode=all LSPs {len(top_names)} hottest: {top_names[:8]}...", file=sys.stderr)
+elif _TOP_N is not None:
+    top_names = sorted(lsp_acl_count.items(), key=lambda x: -x[1])[:_TOP_N]
+    print(f"mode=top{_TOP_N} LSPs {top_names}", file=sys.stderr)
+else:
+    top_names = sorted(lsp_acl_count.items(), key=lambda x: -x[1])[:4]
+    print(f"mode=top4 default LSPs {top_names}", file=sys.stderr)
+
 top_uuids = []
+name_to_uuid = {}
 for name, _ in top_names:
     for l in vm_lsps:
         if l['name'] == name:
-            top_uuids.append(_parse_uuid(l['_uuid']))
+            uid = _parse_uuid(l['_uuid'])
+            top_uuids.append(uid)
+            name_to_uuid[name] = uid
             break
-print(f"top LSPs {top_names}", file=sys.stderr)
+# also build uuid->name for fast lookup
+uuid_to_name = { _parse_uuid(l['_uuid']): l['name'] for l in vm_lsps }
 
 # collect IPs per LSP
 lsp_ips = defaultdict(list)
@@ -306,16 +346,23 @@ if out is None:
     out = Path("traffic.enriched.csv")
 out.parent.mkdir(parents=True, exist_ok=True)
 
-cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","label","multi_card","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain"]
+cols = ["key","family","src","dst","slice","direction","priority","priority_code","action","label","multi_card","dest_port","proto","src_ip","dst_ip","scenario_label","simple_reason","p_level","overriding_chain",
+        "rank","pair_heat","traffic_prio","verdict","send_order"]
 all_rows = []
 with open(out, 'w', newline='', encoding='utf-8') as f:
     w = csv.writer(f)
     w.writerow(cols)
     total = 0
+    pair_cnt = 0
     for i, a_uuid in enumerate(top_uuids):
         for b_uuid in top_uuids[i+1:]:
-            a_lsp_name = next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == a_uuid), a_uuid)
-            b_lsp_name = next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == b_uuid), b_uuid)
+            pair_cnt += 1
+            if _LIMIT_PAIRS and pair_cnt > _LIMIT_PAIRS:
+                break
+            a_lsp_name = uuid_to_name.get(a_uuid) or next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == a_uuid), a_uuid)
+            b_lsp_name = uuid_to_name.get(b_uuid) or next((l['name'] for l in vm_lsps if _parse_uuid(l['_uuid']) == b_uuid), b_uuid)
+            # pair heat for shortlisting: sum ACL counts of both VMs (hottest pairs first)
+            pair_heat = lsp_acl_count.get(a_lsp_name, 0) + lsp_acl_count.get(b_lsp_name, 0)
             key_str = f"{{{a_lsp_name}<->{b_lsp_name}}}"
             pgsA = port_to_pgs.get(a_lsp_name, set())
             pgsB = port_to_pgs.get(b_lsp_name, set())
@@ -592,32 +639,47 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
                         allow_deny_reason = f"{'ALLOW' if 'allow' in (act or '') else 'DENY'} by prio {prio} {dirn} final={final_norm} (top {top_acl.get('priority')} {top_acl.get('action')}) {'shadowed' if acl != top_acl else 'winner'}"
                         rule_desc = f"Prio {prio} {act} {dirn} via PG {pg} ({'/'.join(sorted(shorts)) if shorts else 'no-provenance'}) policy {';'.join([x[0] for x in lng]) if lng else ''} : {m[:280]}"
                         dest_port = str(port_g)  # now always specific, never 'any'
-                        p_level = 'P1' if len(sorted_lst) > 1 else 'P3'
-                        if len(chain_shorts) > 1 and len(distinct_ports) > 1:
+                        # bug-weighted P-level: P0 NF > P1 same-port multi-prio > P2 cross-port override > P3 single
+                        is_nf = (nf_reason and 'NF steering' in nf_reason)
+                        if is_nf:
+                            p_level = 'P0'
+                        elif len(sorted_lst) > 1:
                             p_level = 'P1'
+                        elif len(chain_shorts) > 1:
+                            p_level = 'P2'
+                        else:
+                            p_level = 'P3'
+                        if prio == 0:
+                            p_level = 'P3-default'
                         # winner's OVN label (ACL.external_ids:security_group_rule or PG name) — user asked OVN, not alias
                         top_ext = _map_get(top_acl.get('external_ids')) if top_acl.get('external_ids') else {}
                         label_val = top_ext.get('security_group_rule') or top_ext.get('label') or top_pg
                         multi_card_val = " > ".join(prio_chain)  # full prio chain ss_inter_e > isol_e > app_intra_e
-                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, multi_card_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, 1 if nf_reason and 'NF steering' in nf_reason else 0])
+                        rank_val = rank_of(prio)
+                        verdict_val = 'DENY' if 'drop' in (act or '').lower() or 'deny' in final_norm.lower() else 'ALLOW' if 'allow' in (act or '').lower() or final_norm=='allow' else final_norm.upper()
+                        # for shortlisting: traffic_prio placeholder, will be ranked globally after sort
+                        all_rows.append([key_str, family, a_lsp_name, b_lsp_name, ('src->dst' if pt is not None else 'src->any'), dirn, prio, prio_code(prio), act, label_val, multi_card_val, dest_port, proto_g, sip, dip, scenario_label, simple_reason, p_level, overriding_chain, rank_val, pair_heat, '', verdict_val, '', 0 if not is_nf else 1])
                         total += 1
                 # simple reasons for the synthetic none rows
                 simple_none = f"Traffic sent from {sip} to {dip} on {family} has no matching ALLOW rule in any policy. Default deny applies (OVN NB_Global default drop priority 0 plus explicit drop 1045/1001). Final DENY."
                 simple_none_rev = f"Traffic sent from {dip} to {sip} on {family} (reverse direction) has no matching ALLOW rule. Default DENY."
-                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', sip, dip, 'default__deny', simple_none, 'P3', '', 0])
-                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', dip, sip, 'default__deny', simple_none_rev, 'P3', '', 0])
+                all_rows.append([key_str, family, a_lsp_name, b_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', sip, dip, 'default__deny', simple_none, 'P3-default', '', -1, pair_heat, '', 'DENY', '', 0])
+                all_rows.append([key_str, family, b_lsp_name, a_lsp_name, 'src->none', 'from-lport', 0, 'default_drop', 'drop', '', '', '9001', 'tcp', dip, sip, 'default__deny', simple_none_rev, 'P3-default', '', -1, pair_heat, '', 'DENY', '', 0])
     # ---- merge rows with same decision / same priority breaker / same winner label ----
     # user: udp 9001 + tcp 9001,9002 with same prio breaker + same winner -> one row
     merged_dict = {}
     for r in all_rows:
         # group by everything except dest_port/proto/sip/dip/simple_reason — i.e. same winner decides same way
-        gk = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[15], r[17], r[18])
+        # include rank/pair_heat/verdict for shortlisting but not in merge key beyond p_level+priority
+        gk = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[15], r[17], r[18], r[19], r[22])
         if gk not in merged_dict:
             merged_dict[gk] = {'row': r[:], 'ports': set(), 'protos': set(), 'sips': set(), 'dips': set()}
         if r[11]:
-            merged_dict[gk]['ports'].add(str(r[11]))
+            for pp in str(r[11]).split(','):
+                if pp.strip(): merged_dict[gk]['ports'].add(pp.strip())
         if r[12]:
-            merged_dict[gk]['protos'].add(str(r[12]))
+            for pp in str(r[12]).split(','):
+                if pp.strip(): merged_dict[gk]['protos'].add(pp.strip())
         if r[13]:
             merged_dict[gk]['sips'].add(str(r[13]))
         if r[14]:
@@ -645,9 +707,31 @@ with open(out, 'w', newline='', encoding='utf-8') as f:
         new_rows.append(nr)
     all_rows = new_rows
     total = len(all_rows)
-    # sort: NF first (P0), then priority descending, then key — user asked NF first + sort by priority
-    all_rows.sort(key=lambda r: (0 if r[-1]==1 else 1, -int(r[7]) if str(r[7]).lstrip('-').isdigit() else 9999, r[0]))
+    # sort: bug-weighted P0(100) > P1(90) > P2(80) > P3(10) > default(0), then rank desc, then pair_heat desc, then DENY before ALLOW (60% DENY target), then priority desc
+    def _sort_key(r):
+        plev = r[17]  # p_level
+        w = P_WEIGHT.get(plev, 5)
+        rank = r[19] if isinstance(r[19], int) else -1
+        heat = r[20] if isinstance(r[20], int) else 0
+        verdict_order = 0 if r[22] == 'DENY' else 1  # DENY first for 60% coverage proof
+        prio = r[6] if isinstance(r[6], int) else 0
+        is_nf = r[24] if len(r) > 24 else 0
+        # NF first within same weight already via P0, but also boost
+        return (-w, -is_nf, -rank, -heat, verdict_order, -prio, r[0])
+    all_rows.sort(key=_sort_key)
+    # assign traffic_prio (1..N) and send_order for shortlisting while sending traffic
+    for idx, r in enumerate(all_rows):
+        r[21] = idx + 1  # traffic_prio 1 = send first (hottest bug-weighted)
+        r[23] = idx + 1  # send_order same as traffic_prio
+        # also fill traffic_prio string for readability: P1-0001 etc.
+        # keep numeric for filtering
     for row in all_rows:
+        # drop internal NF flag at -1 position before write (keep rank..send_order)
         w.writerow(row[:-1])
-    print(f"wrote {out} total rows {total} sorted NF-first by priority desc", file=sys.stderr)
+    # summary for shortlisting: counts per P-level and verdict
+    from collections import Counter
+    cnt_plev = Counter(r[17] for r in all_rows)
+    cnt_verdict = Counter(r[22] for r in all_rows)
+    cnt_rank = Counter(r[19] for r in all_rows)
+    print(f"wrote {out} total rows {total} sorted bug-weighted P0>P1>P2>P3 DENY-first pair_heat {dict(cnt_plev)} {dict(cnt_verdict)} rank_top {cnt_rank.most_common(5)} traffic_prio 1..{total}", file=sys.stderr)
 
